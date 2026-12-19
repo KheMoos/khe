@@ -13,7 +13,7 @@ default = []
 grpc = ["moo/grpc", "dep:tonic", "dep:prost", "dep:tokio"]
 
 [dependencies]
-moo = { git = "https://github.com/KheMoos/moo.git", rev = "a9283a42c47fd9164193dac51268bccac9f368ee" }
+moo = { git = "https://github.com/KheMoos/moo.git", rev = "d9a3671ada20ca5601c371a450a6283078429df0" }
 winit = { version = "0.30.13", features = ["rwh_06"] }
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
