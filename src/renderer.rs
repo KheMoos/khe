@@ -32,6 +32,27 @@ struct ViewUniform {
     view_proj: [[f32; 4]; 4],
 }
 
+#[derive(Debug)]
+pub enum SurfaceError {
+    Lost,
+    Validation,
+}
+
+impl std::fmt::Display for SurfaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Lost => "the surface was lost",
+            // wgpu reports a lost device as a validation failure here.
+            Self::Validation => "surface validation failed; the GPU device may have been lost",
+        })
+    }
+}
+
+pub struct Frame {
+    texture: wgpu::SurfaceTexture,
+    suboptimal: bool,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -56,11 +77,15 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<Window>) -> Self {
+    pub async fn new(
+        window: Arc<Window>,
+        display: winit::event_loop::OwnedDisplayHandle,
+    ) -> Self {
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        // GLES cannot present on Wayland unless the instance knows the display connection.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display))
         });
 
         let surface = instance.create_surface(window).unwrap();
@@ -70,6 +95,7 @@ impl Renderer {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .unwrap();
@@ -89,6 +115,7 @@ impl Renderer {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             format: surface_caps.formats[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width,
             height: size.height,
             present_mode: wgpu::PresentMode::Fifo,
@@ -163,8 +190,8 @@ impl Renderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Render Pipeline Layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -175,7 +202,7 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<InstanceInput>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &[
@@ -195,7 +222,7 @@ impl Renderer {
                             format: wgpu::VertexFormat::Float32x3,
                         },
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -218,7 +245,7 @@ impl Renderer {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
         });
 
         // 3. UI Pipeline
@@ -234,7 +261,7 @@ impl Renderer {
         let ui_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("UI Pipeline Layout"),
             bind_group_layouts: &[],
-            push_constant_ranges: &[],
+            immediate_size: 0,
         });
 
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -245,7 +272,7 @@ impl Renderer {
                 module: &ui_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<UiVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[
@@ -262,7 +289,7 @@ impl Renderer {
                             format: wgpu::VertexFormat::Float32x3,
                         },
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &ui_shader,
@@ -285,7 +312,7 @@ impl Renderer {
             },
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
         });
 
         Self {
@@ -385,15 +412,42 @@ impl Renderer {
             .write_buffer(&self.view_buffer, 0, bytemuck::cast_slice(&[uniform]));
     }
 
+    /// Returns `None` when nothing can be drawn yet and acquisition should be retried later.
+    pub fn acquire_frame(&mut self) -> Result<Option<Frame>, SurfaceError> {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) => Ok(Some(Frame {
+                texture,
+                suboptimal: false,
+            })),
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Ok(Some(Frame {
+                texture,
+                suboptimal: true,
+            })),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                Ok(None)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                Ok(None)
+            }
+            // Recovering means recreating the surface from the instance and window, which the
+            // renderer does not keep.
+            wgpu::CurrentSurfaceTexture::Lost => Err(SurfaceError::Lost),
+            wgpu::CurrentSurfaceTexture::Validation => Err(SurfaceError::Validation),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render_compute(
         &mut self,
+        frame: Frame,
         instance_buffer: &wgpu::Buffer,
         count: u32,
         gui_renderer: Option<&mut egui_wgpu::Renderer>,
         gui_primitives: &[egui::ClippedPrimitive],
         screen_descriptor: &egui_wgpu::ScreenDescriptor,
         capture_request: Option<&std::path::Path>,
-    ) -> Result<(), wgpu::SurfaceError> {
+    ) {
         // Render to Offscreen Texture
         let view = &self.render_view;
 
@@ -402,7 +456,10 @@ impl Renderer {
         // 1. Sim -> Offscreen Texture
         // 2. GUI (containing Image of Sim) -> Surface (Swapchain)
 
-        let surface_texture = self.surface.get_current_texture()?;
+        let Frame {
+            texture: surface_texture,
+            suboptimal,
+        } = frame;
         let surface_view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -460,6 +517,7 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 occlusion_query_set: None,
                 timestamp_writes: None,
+                multiview_mask: None,
             });
 
             render_pass.set_pipeline(&self.pipeline);
@@ -501,6 +559,7 @@ impl Renderer {
                     depth_stencil_attachment: None,
                     occlusion_query_set: None,
                     timestamp_writes: None,
+                    multiview_mask: None,
                 })
                 .forget_lifetime();
 
@@ -520,9 +579,12 @@ impl Renderer {
             println!("Screenshot saved to {:?}", path);
         }
 
-        surface_texture.present();
+        self.queue.present(surface_texture);
 
-        Ok(())
+        // A suboptimal texture still presents; the surface can only be reconfigured once it is released.
+        if suboptimal {
+            self.surface.configure(&self.device, &self.config);
+        }
     }
 
     pub fn capture_texture(
@@ -594,7 +656,9 @@ impl Renderer {
         }
 
         // 4. Read data
-        let data = buffer_slice.get_mapped_range();
+        let data = buffer_slice
+            .get_mapped_range()
+            .expect("Screenshot buffer is not mapped");
 
         // Remove padding
         let mut pixels: Vec<u8> = Vec::with_capacity((width * height * 4) as usize);
