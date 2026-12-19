@@ -12,6 +12,11 @@ crate-type = ["cdylib", "rlib"]
 name = "khe"
 required-features = ["viewer"]
 
+# Needs its own main to report a test as skipped at run time.
+[[test]]
+name = "headless"
+harness = false
+
 [features]
 default = ["viewer"]
 viewer = ["dep:moo", "dep:winit", "dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
@@ -43,3 +48,6 @@ web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlC
 console_error_panic_hook = "0.1"
 console_log = "1.0"
 getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+libtest-mimic = "0.8.2"
