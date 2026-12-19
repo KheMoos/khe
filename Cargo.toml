@@ -3,7 +3,7 @@ name = "khe"
 version = "0.0.4"
 edition = "2024"
 description = "KheMoos rendering engine and interactive visualization application"
-repository = "https://github.com/KheMoos/Khe"
+repository = "https://github.com/KheMoos/khe"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -13,7 +13,7 @@ default = []
 grpc = ["moo/grpc", "dep:tonic", "dep:prost", "dep:tokio"]
 
 [dependencies]
-moo = { git = "https://github.com/KheMoos/Moo.git", rev = "2bfb2c607a7fe61369aacaa8ce1061b8427d12d7" }
+moo = { git = "https://github.com/KheMoos/moo.git", rev = "2bfb2c607a7fe61369aacaa8ce1061b8427d12d7" }
 winit = { version = "0.30", features = ["rwh_06"] }
 wgpu = "27"
 bytemuck = { version = "1", features = ["derive"] }

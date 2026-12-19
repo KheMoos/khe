@@ -2050,7 +2050,7 @@ dependencies = [
 [[package]]
 name = "moo"
 version = "0.0.4"
-source = "git+https://github.com/KheMoos/Moo.git?rev=2bfb2c607a7fe61369aacaa8ce1061b8427d12d7#2bfb2c607a7fe61369aacaa8ce1061b8427d12d7"
+source = "git+https://github.com/KheMoos/moo.git?rev=2bfb2c607a7fe61369aacaa8ce1061b8427d12d7#2bfb2c607a7fe61369aacaa8ce1061b8427d12d7"
 dependencies = [
  "anyhow",
  "bytemuck",

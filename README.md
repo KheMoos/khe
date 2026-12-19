@@ -6,7 +6,7 @@
 
 **Khe is a Rust rendering engine for real-world simulation and scientific visualization.**
 
-Khe develops our own Rust rendering engine for real-world simulation: materials, lighting, fluid surfaces, and scientific visualization. Its companion, [Moo](https://github.com/KheMoos/Moo), provides the general physics engine.
+Khe develops our own Rust rendering engine for real-world simulation: materials, lighting, fluid surfaces, and scientific visualization. Its companion, [Moo](https://github.com/KheMoos/moo), provides the general physics engine.
 
 ## Current state
 
@@ -31,7 +31,7 @@ Khe owns rendering and the current interactive viewer. Moo owns physical state, 
 
 ## History
 
-This repository was extracted from the `khe/` directory of [Moo](https://github.com/KheMoos/Moo), preserving that directory's Git history. The original shared history and release tags remain in Moo.
+This repository was extracted from the `khe/` directory of [Moo](https://github.com/KheMoos/moo), preserving that directory's Git history. The original shared history and release tags remain in Moo.
 
 ## Dependency boundary
 
@@ -39,4 +39,4 @@ Currently, this crate depends on Moo for its viewer and simulation backend. Moo 
 
 The intended Khe rendering core is independently usable. A separate viewer/adapter will depend on both Khe and Moo and translate simulation output into rendering inputs. That separation is planned, not yet implemented.
 
-The immediate development priority is Moo correctness, physical validation, and reliable bulk execution. Khe receives necessary maintenance while advanced rendering follows the physics foundation. See the shared [architecture and development order](https://github.com/KheMoos/Moo/blob/main/docs/ARCHITECTURE.md).
+The immediate development priority is Moo correctness, physical validation, and reliable bulk execution. Khe receives necessary maintenance while advanced rendering follows the physics foundation. See the shared [architecture and development order](https://github.com/KheMoos/moo/blob/main/docs/ARCHITECTURE.md).
