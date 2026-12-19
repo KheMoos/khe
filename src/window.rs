@@ -256,6 +256,9 @@ impl ApplicationHandler<AsyncInitData> for App {
             WindowEvent::Resized(physical_size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(physical_size);
+                    if let Some(texture_id) = gui.texture_id {
+                        renderer.update_texture(&mut gui.renderer, texture_id);
+                    }
                     let aspect = physical_size.width as f32 / physical_size.height as f32;
                     let world_width = 800.0;
                     let world_height = world_width / aspect;

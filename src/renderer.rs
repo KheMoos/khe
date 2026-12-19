@@ -679,5 +679,13 @@ impl Renderer {
         )
     }
 
-    // Old capture_screenshot removed or refactored
+    /// Points `id` at the current offscreen texture, which `resize` replaces.
+    pub fn update_texture(&self, gui_renderer: &mut egui_wgpu::Renderer, id: egui::TextureId) {
+        gui_renderer.update_egui_texture_from_wgpu_texture(
+            &self.device,
+            &self.render_view,
+            wgpu::FilterMode::Linear,
+            id,
+        );
+    }
 }
