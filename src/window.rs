@@ -1,19 +1,164 @@
+use crate::device::{AdapterChoice, request_device};
+use crate::error::Error;
+use crate::options::{Options, USAGE};
 use crate::renderer::Renderer;
+use crate::surface::WindowSurface;
 use moo::simulation::Simulation;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use winit::{
     event::*,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle},
     window::Window,
 };
 
 #[cfg(target_arch = "wasm32")]
 use winit::platform::web::WindowExtWebSys;
 
-pub struct AsyncInitData {
-    pub renderer: Renderer,
-    pub sim: Simulation,
-    pub gui: Gui,
+/// Why the viewer could not start, or stopped early.
+#[derive(Debug)]
+pub enum ViewerError {
+    Usage(String),
+    EventLoop(winit::error::EventLoopError),
+    Window(winit::error::OsError),
+    CreateSurface(wgpu::CreateSurfaceError),
+    UnsupportedSurface,
+    SurfaceLost,
+    SurfaceValidation,
+    Render(Error),
+    SaveScreenshot {
+        path: PathBuf,
+        source: image::ImageError,
+    },
+    NeverVisible,
+    ClosedBeforeScreenshot {
+        frame: u64,
+    },
+}
+
+impl std::fmt::Display for ViewerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Usage(mistake) => write!(f, "{mistake}\n\n{USAGE}"),
+            Self::EventLoop(e) => write!(f, "cannot run the window event loop: {e}"),
+            Self::Window(e) => write!(f, "cannot open a window: {e}"),
+            Self::CreateSurface(e) => write!(f, "cannot draw to the window: {e}"),
+            Self::UnsupportedSurface => {
+                f.write_str("cannot draw to the window: the graphics adapter does not support it")
+            }
+            Self::SurfaceLost => f.write_str("cannot draw to the window: the surface was lost"),
+            // wgpu reports a lost device as a validation failure here.
+            Self::SurfaceValidation => f.write_str(
+                "cannot draw to the window: surface validation failed; the GPU device may have been lost",
+            ),
+            Self::Render(e) => e.fmt(f),
+            Self::SaveScreenshot { path, source } => {
+                write!(f, "cannot save the screenshot to {}: {source}", path.display())
+            }
+            Self::NeverVisible => write!(
+                f,
+                "no screenshot was taken: the window was not visible for {} seconds",
+                SCREENSHOT_TIMEOUT.as_secs()
+            ),
+            Self::ClosedBeforeScreenshot { frame } => write!(
+                f,
+                "no screenshot was taken: the window was closed before frame {frame}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ViewerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::EventLoop(e) => Some(e),
+            Self::Window(e) => Some(e),
+            Self::CreateSurface(e) => Some(e),
+            Self::Render(e) => Some(e),
+            Self::SaveScreenshot { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<Error> for ViewerError {
+    fn from(e: Error) -> Self {
+        Self::Render(e)
+    }
+}
+
+struct AsyncInitData {
+    renderer: Renderer,
+    surface: WindowSurface,
+    sim: Simulation,
+    gui: Gui,
+}
+
+type InitResult = Result<AsyncInitData, ViewerError>;
+
+async fn init(
+    window: Arc<Window>,
+    display: OwnedDisplayHandle,
+    adapter: AdapterChoice,
+) -> InitResult {
+    // GLES cannot present on Wayland unless the instance knows the display connection.
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+        Box::new(display),
+    ));
+    let surface = instance
+        .create_surface(window.clone())
+        .map_err(ViewerError::CreateSurface)?;
+    // Moo's compute shaders run on this device too, and need more than drawing does.
+    let limits = wgpu::Limits::default();
+    let (adapter, device, queue) =
+        request_device(&instance, &adapter, Some(&surface), limits).await?;
+
+    // A window can start out without any area, which an image cannot.
+    let size = window.inner_size();
+    let (width, height) = (size.width.max(1), size.height.max(1));
+    let mut renderer = Renderer::new(device.clone(), queue, width, height)?;
+    renderer.update_camera_ortho(800.0, 600.0);
+    let surface = WindowSurface::new(surface, &adapter, device, width, height)?;
+
+    let sim = Simulation::new(renderer.device(), 4096).await;
+
+    let egui_ctx = egui::Context::default();
+    let egui_state = EguiState::new(
+        egui_ctx.clone(),
+        egui::ViewportId::ROOT,
+        &window,
+        Some(window.scale_factor() as f32),
+        None,
+        Some(2048),
+    );
+    let mut egui_renderer = EguiRenderer::new(
+        renderer.device(),
+        surface.format(),
+        egui_wgpu::RendererOptions::default(),
+    );
+    let texture_id = egui_renderer.register_native_texture(
+        renderer.device(),
+        renderer.image_view(),
+        wgpu::FilterMode::Linear,
+    );
+    let gui = Gui::new(egui_ctx, egui_state, egui_renderer, texture_id);
+
+    Ok(AsyncInitData {
+        renderer,
+        surface,
+        sim,
+        gui,
+    })
+}
+
+fn save_screenshot(renderer: &Renderer, path: &Path) -> Result<(), ViewerError> {
+    renderer
+        .capture()?
+        .save(path)
+        .map_err(|source| ViewerError::SaveScreenshot {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 use egui_wgpu::Renderer as EguiRenderer;
@@ -34,14 +179,20 @@ pub struct Gui {
     mouse_pressed: bool,
 
     // Viewport
-    texture_id: Option<egui::TextureId>,
+    texture_id: egui::TextureId,
 
-    // Request
+    // Screenshot button
     screenshot_requested: bool,
+    screenshot_status: String,
 }
 
 impl Gui {
-    fn new(ctx: egui::Context, state: EguiState, renderer: EguiRenderer) -> Self {
+    fn new(
+        ctx: egui::Context,
+        state: EguiState,
+        renderer: EguiRenderer,
+        texture_id: egui::TextureId,
+    ) -> Self {
         Self {
             ctx,
             state,
@@ -51,13 +202,12 @@ impl Gui {
             dt_log: -2.3, // ~0.005
             cursor_pos: None,
             mouse_pressed: false,
-            texture_id: None,
+            texture_id,
             screenshot_requested: false,
+            screenshot_status: String::new(),
         }
     }
 }
-
-// Gui struct unchanged
 
 use winit::application::ApplicationHandler;
 use winit::window::WindowId;
@@ -70,9 +220,10 @@ const SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 
 struct App {
     #[allow(unused)]
-    proxy: EventLoopProxy<AsyncInitData>,
+    proxy: EventLoopProxy<InitResult>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    surface: Option<WindowSurface>,
     sim: Option<Simulation>,
     gui: Option<Gui>,
 
@@ -82,40 +233,54 @@ struct App {
 
     // Automation
     frame_count: u64,
+    /// Cleared once the frame is saved.
     screenshot_frame: Option<u64>,
+    screenshot_path: PathBuf,
     undrawable_since: Option<std::time::Instant>,
-    screenshot_failed: bool,
+
+    adapter: AdapterChoice,
+    failure: Option<ViewerError>,
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<AsyncInitData>) -> Self {
-        // Parse CLI args for screenshot frame
-        let mut screenshot_frame = None;
-        for arg in std::env::args() {
-            if let Some(f) = arg.strip_prefix("--screenshot=")
-                .and_then(|s| s.parse().ok()) 
-            {
-                screenshot_frame = Some(f);
-            }
-        }
-
+    fn new(proxy: EventLoopProxy<InitResult>, options: Options) -> Self {
         Self {
             proxy,
             window: None,
             renderer: None,
+            surface: None,
             sim: None,
             gui: None,
             init_width: 800.0,
             init_height: 600.0,
             frame_count: 0,
-            screenshot_frame,
+            screenshot_frame: options.screenshot_frame,
+            screenshot_path: options.screenshot_path,
             undrawable_since: None,
-            screenshot_failed: false,
+            adapter: options.adapter,
+            failure: None,
         }
+    }
+
+    fn start(&mut self, event_loop: &ActiveEventLoop, init: InitResult) {
+        match init {
+            Ok(data) => {
+                self.renderer = Some(data.renderer);
+                self.surface = Some(data.surface);
+                self.sim = Some(data.sim);
+                self.gui = Some(data.gui);
+            }
+            Err(e) => self.fail(event_loop, e),
+        }
+    }
+
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: ViewerError) {
+        self.failure = Some(error);
+        event_loop.exit();
     }
 }
 
-impl ApplicationHandler<AsyncInitData> for App {
+impl ApplicationHandler<InitResult> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             let window_attrs = Window::default_attributes()
@@ -125,7 +290,10 @@ impl ApplicationHandler<AsyncInitData> for App {
                     self.init_height,
                 ));
 
-            let window = Arc::new(event_loop.create_window(window_attrs).unwrap());
+            let window = match event_loop.create_window(window_attrs) {
+                Ok(window) => Arc::new(window),
+                Err(e) => return self.fail(event_loop, ViewerError::Window(e)),
+            };
             self.window = Some(window.clone());
 
             // WASM: Append Canvas
@@ -143,75 +311,21 @@ impl ApplicationHandler<AsyncInitData> for App {
                     .expect("Failed to append canvas to document");
             }
 
-            let window_clone = window.clone();
-            let display = event_loop.owned_display_handle();
-            #[cfg(target_arch = "wasm32")]
-            let proxy = self.proxy.clone();
+            let init = init(
+                window,
+                event_loop.owned_display_handle(),
+                self.adapter.clone(),
+            );
 
-            // Native: Sync Init using pollster
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let (renderer, sim, gui) = pollster::block_on(async move {
-                    let mut renderer = Renderer::new(window_clone.clone(), display).await;
-                    renderer.update_camera_ortho(800.0, 600.0);
-                    let sim = Simulation::new(renderer.device(), 4096).await;
+            self.start(event_loop, pollster::block_on(init));
 
-                    let egui_ctx = egui::Context::default();
-                    let egui_state = EguiState::new(
-                        egui_ctx.clone(),
-                        egui::ViewportId::ROOT,
-                        &window_clone,
-                        Some(window_clone.scale_factor() as f32),
-                        None,
-                        Some(2048),
-                    );
-                    let egui_renderer = EguiRenderer::new(
-                        renderer.device(),
-                        wgpu::TextureFormat::Bgra8UnormSrgb,
-                        egui_wgpu::RendererOptions::default(),
-                    );
-                    let mut gui = Gui::new(egui_ctx, egui_state, egui_renderer);
-
-                    // Register Offscreen Texture
-                    gui.texture_id = Some(renderer.register_texture(&mut gui.renderer));
-
-                    (renderer, sim, gui)
-                });
-                self.renderer = Some(renderer);
-                self.sim = Some(sim);
-                self.gui = Some(gui);
-            }
-
-            // WASM: Async Init using spawn_local
             #[cfg(target_arch = "wasm32")]
             {
+                let proxy = self.proxy.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let mut renderer = Renderer::new(window_clone.clone(), display).await;
-                    renderer.update_camera_ortho(800.0, 600.0);
-                    let sim = Simulation::new(renderer.device(), 4096).await;
-
-                    let egui_ctx = egui::Context::default();
-                    let egui_state = EguiState::new(
-                        egui_ctx.clone(),
-                        egui::ViewportId::ROOT,
-                        &window_clone,
-                        Some(window_clone.scale_factor() as f32),
-                        None,
-                        Some(2048),
-                    );
-                    let egui_renderer = EguiRenderer::new(
-                        renderer.device(),
-                        wgpu::TextureFormat::Bgra8UnormSrgb,
-                        egui_wgpu::RendererOptions::default(),
-                    );
-                    let mut gui = Gui::new(egui_ctx, egui_state, egui_renderer);
-
-                    // Register Offscreen Texture
-                    gui.texture_id = Some(renderer.register_texture(&mut gui.renderer));
-
-                    proxy
-                        .send_event(AsyncInitData { renderer, sim, gui })
-                        .expect("Failed to send init event");
+                    let sent = proxy.send_event(init.await);
+                    assert!(sent.is_ok(), "Failed to send init event");
                 });
             }
         }
@@ -223,10 +337,8 @@ impl ApplicationHandler<AsyncInitData> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AsyncInitData) {
-        self.renderer = Some(event.renderer);
-        self.sim = Some(event.sim);
-        self.gui = Some(event.gui);
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, init: InitResult) {
+        self.start(event_loop, init);
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -254,11 +366,23 @@ impl ApplicationHandler<AsyncInitData> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(physical_size) => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.resize(physical_size);
-                    if let Some(texture_id) = gui.texture_id {
-                        renderer.update_texture(&mut gui.renderer, texture_id);
+                // A minimized window has no area to draw.
+                if physical_size.width == 0 || physical_size.height == 0 {
+                    return;
+                }
+                if let (Some(renderer), Some(surface)) =
+                    (self.renderer.as_mut(), self.surface.as_mut())
+                {
+                    if let Err(e) = renderer.resize(physical_size.width, physical_size.height) {
+                        return self.fail(event_loop, e.into());
                     }
+                    surface.resize(physical_size.width, physical_size.height);
+                    gui.renderer.update_egui_texture_from_wgpu_texture(
+                        renderer.device(),
+                        renderer.image_view(),
+                        wgpu::FilterMode::Linear,
+                        gui.texture_id,
+                    );
                     let aspect = physical_size.width as f32 / physical_size.height as f32;
                     let world_width = 800.0;
                     let world_height = world_width / aspect;
@@ -274,17 +398,17 @@ impl ApplicationHandler<AsyncInitData> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                // Safely get components
-                if self.renderer.is_none() || self.sim.is_none() {
+                let (Some(renderer), Some(surface), Some(sim)) = (
+                    self.renderer.as_ref(),
+                    self.surface.as_ref(),
+                    self.sim.as_mut(),
+                ) else {
                     return;
-                }
-
-                let renderer = self.renderer.as_mut().unwrap();
-                let sim = self.sim.as_mut().unwrap();
+                };
 
                 // Acquired before any simulation work so that a frame that cannot be shown does
                 // not advance the simulation.
-                let frame = match renderer.acquire_frame() {
+                let frame = match surface.acquire_frame() {
                     Ok(Some(frame)) => frame,
                     Ok(None) => {
                         // Nobody may be there to uncover the window during an automated capture.
@@ -293,9 +417,7 @@ impl ApplicationHandler<AsyncInitData> for App {
                                 .undrawable_since
                                 .get_or_insert_with(std::time::Instant::now);
                             if since.elapsed() >= SCREENSHOT_TIMEOUT {
-                                self.screenshot_failed = true;
-                                event_loop.exit();
-                                return;
+                                return self.fail(event_loop, ViewerError::NeverVisible);
                             }
                         }
                         // Metal reports a covered window without blocking, so retrying on every
@@ -303,11 +425,7 @@ impl ApplicationHandler<AsyncInitData> for App {
                         event_loop.set_control_flow(ControlFlow::wait_duration(SURFACE_RETRY));
                         return;
                     }
-                    Err(e) => {
-                        eprintln!("Render Error: {e}");
-                        event_loop.exit();
-                        return;
-                    }
+                    Err(e) => return self.fail(event_loop, e),
                 };
                 event_loop.set_control_flow(ControlFlow::Poll);
                 self.undrawable_since = None;
@@ -344,12 +462,9 @@ impl ApplicationHandler<AsyncInitData> for App {
                             }
 
                             if ui.button("📷 Screenshot").clicked() {
-                                // Just a flag, handled in render loop?
-                                // Actually, I need to pass the request to render_compute.
-                                // But Render Compute is called LATER.
-                                // I need to store the request in `gui` state?
                                 gui.screenshot_requested = true;
                             }
+                            ui.label(&gui.screenshot_status);
 
                             ui.separator();
                             ui.label("Simulation Parameters");
@@ -368,51 +483,49 @@ impl ApplicationHandler<AsyncInitData> for App {
                     // 2. Central Panel (Viewport)
                     egui::CentralPanel::default().show(ui, |ui| {
                         // Draw Offscreen Texture
-                        if let Some(texture_id) = gui.texture_id {
-                            let available_size = ui.available_size();
-                            let img = egui::Image::new(egui::load::SizedTexture::new(
-                                texture_id,
-                                available_size,
-                            ));
-                            let response = ui.add(img);
+                        let available_size = ui.available_size();
+                        let img = egui::Image::new(egui::load::SizedTexture::new(
+                            gui.texture_id,
+                            available_size,
+                        ));
+                        let response = ui.add(img);
 
-                            // Input Translation: Viewport(UI) -> World
-                            let rect = response.rect;
-                            #[allow(clippy::collapsible_if)]
-                            if let Some(mouse_pos) = ui.input(|i| i.pointer.hover_pos()) {
-                                if rect.contains(mouse_pos) {
-                                    // Local coordinates in the Image widget
-                                    let local_x = mouse_pos.x - rect.min.x;
-                                    let local_y = mouse_pos.y - rect.min.y;
+                        // Input Translation: Viewport(UI) -> World
+                        let rect = response.rect;
+                        #[allow(clippy::collapsible_if)]
+                        if let Some(mouse_pos) = ui.input(|i| i.pointer.hover_pos()) {
+                            if rect.contains(mouse_pos) {
+                                // Local coordinates in the Image widget
+                                let local_x = mouse_pos.x - rect.min.x;
+                                let local_y = mouse_pos.y - rect.min.y;
 
-                                    // Normalized Device Coordinates (-1 to 1)
-                                    // Note: Inverted Y (Screen y goes down, World y goes up) -- Wait, Projection is orthographic.
-                                    // Renderer Ortho: -half_w to half_w. 0,0 is center.
-                                    // Texture: 0,0 is Top-Left (Vulkan/WGPU y down? No, WGPU NDC y is up, but standard texture sampling is y down 0..1)
+                                // Normalized Device Coordinates (-1 to 1)
+                                // Note: Inverted Y (Screen y goes down, World y goes up) -- Wait, Projection is orthographic.
+                                // Renderer Ortho: -half_w to half_w. 0,0 is center.
+                                // Texture: 0,0 is Top-Left (Vulkan/WGPU y down? No, WGPU NDC y is up, but standard texture sampling is y down 0..1)
 
-                                    // Let's assume standard UV Mapping where (0,0) is Top-Left of the image.
-                                    let uv_x = local_x / rect.width();
-                                    let uv_y = local_y / rect.height();
+                                // Let's assume standard UV Mapping where (0,0) is Top-Left of the image.
+                                let uv_x = local_x / rect.width();
+                                let uv_y = local_y / rect.height();
 
-                                    // Map UV to World (using current camera settings)
-                                    let aspect = rect.width() / rect.height();
+                                // Map UV to World (using current camera settings)
+                                let aspect = rect.width() / rect.height();
 
-                                    // NOTE: We update camera to match the window aspect, but here the aspect might differ due to SidePanel.
-                                    // Ideally we should update camera based on THIS rect size.
-                                    // For now, let's assume loose coupling.
+                                // NOTE: We update camera to match the window aspect, but here the aspect might differ due to SidePanel.
+                                // Ideally we should update camera based on THIS rect size.
+                                // For now, let's assume loose coupling.
 
-                                    let view_width = 800.0; // Fixed World Width for zoom
-                                    let view_height = view_width / aspect;
+                                let view_width = 800.0; // Fixed World Width for zoom
+                                let view_height = view_width / aspect;
 
-                                    let world_x = (uv_x * 2.0 - 1.0) * (view_width / 2.0);
-                                    let world_y = (1.0 - uv_y * 2.0) * (view_height / 2.0); // Flip Y
+                                let world_x = (uv_x * 2.0 - 1.0) * (view_width / 2.0);
+                                let world_y = (1.0 - uv_y * 2.0) * (view_height / 2.0); // Flip Y
 
-                                    world_mouse = [world_x, world_y];
+                                world_mouse = [world_x, world_y];
 
-                                    // Only interact if hovering viewport
-                                    if ui.input(|i| i.pointer.primary_down()) {
-                                        is_interacting = true;
-                                    }
+                                // Only interact if hovering viewport
+                                if ui.input(|i| i.pointer.primary_down()) {
+                                    is_interacting = true;
                                 }
                             }
                         }
@@ -446,7 +559,7 @@ impl ApplicationHandler<AsyncInitData> for App {
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
 
                 let screen_descriptor = egui_wgpu::ScreenDescriptor {
-                    size_in_pixels: [renderer.size.width, renderer.size.height],
+                    size_in_pixels: surface.size(),
                     pixels_per_point: window.scale_factor() as f32,
                 };
 
@@ -463,34 +576,13 @@ impl ApplicationHandler<AsyncInitData> for App {
                     }
                 }
 
-                // Determine Capture Request
-                let mut capture_path = None;
-                let manual_path = std::path::Path::new(
-                    "/Users/khemoo/.gemini/antigravity/brain/7c1dfcc0-c8f9-4947-b7ea-48bfdab9b1e1/manual_screenshot.png",
-                );
-                let auto_path = std::path::Path::new(
-                    "/Users/khemoo/.gemini/antigravity/brain/7c1dfcc0-c8f9-4947-b7ea-48bfdab9b1e1/screenshot.png",
-                );
-
-                if gui.screenshot_requested {
-                    capture_path = Some(manual_path);
-                    gui.screenshot_requested = false;
-                }
-
-                // Auto-Screenshot via CLI
-                self.frame_count += 1;
-                if self.screenshot_frame == Some(self.frame_count) {
-                    capture_path = Some(auto_path);
-                }
-
-                renderer.render_compute(
+                renderer.render(sim.compute.current_buffer(), sim.n_particles);
+                surface.present_gui(
+                    renderer.queue(),
                     frame,
-                    sim.compute.current_buffer(),
-                    sim.n_particles,
-                    Some(&mut gui.renderer),
+                    &mut gui.renderer,
                     &clipped_primitives,
                     &screen_descriptor,
-                    capture_path,
                 );
 
                 // The primitives painted above may still use these textures.
@@ -498,10 +590,26 @@ impl ApplicationHandler<AsyncInitData> for App {
                     gui.renderer.free_texture(&id);
                 }
 
-                if self.screenshot_frame.is_some()
-                    && self.frame_count >= self.screenshot_frame.unwrap()
-                {
-                    event_loop.exit();
+                self.frame_count += 1;
+                let scheduled = self.screenshot_frame == Some(self.frame_count);
+                if scheduled || gui.screenshot_requested {
+                    gui.screenshot_requested = false;
+                    let saved = save_screenshot(renderer, &self.screenshot_path);
+                    if scheduled {
+                        self.screenshot_frame = None;
+                        match saved {
+                            Ok(()) => {
+                                println!("Screenshot saved to {}", self.screenshot_path.display());
+                                event_loop.exit();
+                            }
+                            Err(e) => self.fail(event_loop, e),
+                        }
+                    } else {
+                        gui.screenshot_status = match saved {
+                            Ok(()) => format!("Saved to {}", self.screenshot_path.display()),
+                            Err(e) => e.to_string(),
+                        };
+                    }
                 }
             }
             _ => {}
@@ -518,20 +626,27 @@ impl ApplicationHandler<AsyncInitData> for App {
     }
 }
 
-pub fn run() {
-    let event_loop = EventLoop::<AsyncInitData>::with_user_event()
+/// Opens the viewer, configured by the command line, and returns when it closes.
+pub fn run() -> Result<(), ViewerError> {
+    if std::env::args().any(|arg| arg == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let options = Options::parse(std::env::args().skip(1)).map_err(ViewerError::Usage)?;
+
+    let event_loop = EventLoop::<InitResult>::with_user_event()
         .build()
-        .unwrap();
+        .map_err(ViewerError::EventLoop)?;
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(proxy);
-    let _ = event_loop.run_app(&mut app);
-    if app.screenshot_failed {
-        eprintln!(
-            "Screenshot failed: the window was not visible for {} seconds",
-            SCREENSHOT_TIMEOUT.as_secs()
-        );
-        std::process::exit(1);
+    let mut app = App::new(proxy, options);
+    event_loop
+        .run_app(&mut app)
+        .map_err(ViewerError::EventLoop)?;
+    match (app.failure, app.screenshot_frame) {
+        (Some(e), _) => Err(e),
+        (None, Some(frame)) => Err(ViewerError::ClosedBeforeScreenshot { frame }),
+        (None, None) => Ok(()),
     }
 }
