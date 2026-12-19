@@ -51,3 +51,5 @@ getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 libtest-mimic = "0.8.2"
+# The noop backend lets a test choose the limits of its adapter.
+wgpu = { version = "30", features = ["noop"] }

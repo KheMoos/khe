@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Tests
 
-The image tests run without a window. On a machine with no graphics adapter they are reported as ignored, with the reason. Set `KHE_REQUIRE_ADAPTER=1` to make them fail instead, for example in CI.
+The image tests run without a window. On a machine with no graphics adapter they are reported as ignored, with the reason. Set `KHE_REQUIRE_ADAPTER=1` to make them fail instead, for example in CI. An empty value or `0` leaves this off.
 
 ### Other notes
 

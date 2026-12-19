@@ -1,12 +1,35 @@
 //! Renders without a window and checks the pixels.
 //!
 //! The image tests are reported as ignored, with the reason, on a machine without any graphics
-//! adapter. Set `KHE_REQUIRE_ADAPTER` to make them fail there instead.
+//! adapter. Set `KHE_REQUIRE_ADAPTER=1` to make them fail there instead.
 
 use khe::wgpu::{self, util::DeviceExt};
 use khe::{AdapterChoice, Error, InstanceInput, Renderer};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
-use std::process::ExitCode;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::{ffi::OsStr, process::ExitCode};
+
+/// Refuses huge allocations, so that a test can run out of memory without using it up.
+struct LimitedAllocator;
+
+const MAX_ALLOCATION: usize = 1 << 30;
+
+#[global_allocator]
+static ALLOCATOR: LimitedAllocator = LimitedAllocator;
+
+// SAFETY: a null pointer reports a failed allocation, and everything else is left to `System`.
+unsafe impl GlobalAlloc for LimitedAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() > MAX_ALLOCATION {
+            return std::ptr::null_mut();
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
 
 const BACKGROUND: [u8; 4] = [13, 13, 20, 255];
 // The middle of a particle that lies between the lines of the refraction shader's grid.
@@ -51,6 +74,26 @@ fn main() -> ExitCode {
             assert_pixel(&image, 85, 70, PARTICLE);
             Ok(())
         }),
+        image_test("particles_are_round_and_have_their_radius", || {
+            let mut particle = particle_at(40, 24, 64, 64);
+            particle.radius = 20.0;
+            let image = draw(&renderer(64, 64)?, &[particle])?;
+            // Values worked out from the shader's formulas at 0.8 and 0.9 of the radius. From 0.85
+            // outwards the particle fades into the background, so the second needs blending.
+            for (x, y) in [(56, 24), (40, 8)] {
+                assert_pixel(&image, x, y, [13, 23, 45, 255]);
+            }
+            for (x, y) in [(58, 24), (40, 6)] {
+                assert_pixel(&image, x, y, [24, 31, 48, 255]);
+            }
+            for (x, y) in [(61, 24), (19, 24), (40, 3), (40, 45)] {
+                assert_pixel(&image, x, y, BACKGROUND);
+            }
+            for (x, y) in [(57, 7), (23, 7), (57, 41), (23, 41)] {
+                assert_pixel(&image, x, y, BACKGROUND);
+            }
+            Ok(())
+        }),
         image_test("resize_changes_the_image", || {
             let mut renderer = renderer(64, 64)?;
             draw(&renderer, &[])?;
@@ -79,6 +122,45 @@ fn main() -> ExitCode {
             renderer.device().destroy();
             let result = renderer.capture();
             assert!(matches!(result, Err(Error::Capture(_))), "got {result:?}");
+            Ok(())
+        }),
+        image_test("an_adapter_is_found_by_name_in_any_case", || {
+            let name = renderer(64, 64)?.device().adapter_info().name;
+            for spelling in [name.clone(), name.to_uppercase(), name.to_lowercase()] {
+                let choice = AdapterChoice::Named(spelling);
+                let found = pollster::block_on(Renderer::headless(&choice, 64, 64))?;
+                assert_eq!(found.device().adapter_info().name, name);
+            }
+            Ok(())
+        }),
+        Trial::test("image_too_large_to_capture_is_an_error", || {
+            // 128 pixels take exactly 512 bytes per row, and 129 are padded to 768.
+            let (device, queue) = noop_device(512 * 128);
+            let mut renderer = Renderer::new(device, queue, 128, 128).map_err(Failed::from)?;
+            let result = renderer.resize(129, 128);
+            assert!(
+                matches!(result, Err(Error::ImageSize { .. })),
+                "got {result:?}"
+            );
+            Ok(())
+        }),
+        Trial::test("running_out_of_memory_is_an_error", || {
+            // The noop backend allocates buffers but not textures, so only the capture fails.
+            let (device, queue) = noop_device(2 * MAX_ALLOCATION as u64);
+            let renderer = Renderer::new(device, queue, 1 << 14, 1 << 15).map_err(Failed::from)?;
+            match renderer.capture() {
+                Err(Error::Capture(reason)) => {
+                    assert!(reason.to_lowercase().contains("memory"), "got {reason}")
+                }
+                other => return Err(format!("got {other:?}").into()),
+            }
+            Ok(())
+        }),
+        Trial::test("adapter_requirement_can_be_switched_off", || {
+            assert!(is_on(Some(OsStr::new("1"))));
+            for off in [None, Some(OsStr::new("")), Some(OsStr::new("0"))] {
+                assert!(!is_on(off), "{off:?} is on");
+            }
             Ok(())
         }),
         Trial::test("unknown_adapter_is_an_error", || {
@@ -110,11 +192,43 @@ fn main() -> ExitCode {
 fn image_test(name: &str, body: fn() -> Result<(), Error>) -> Trial {
     Trial::ignorable_test(name, move || match body() {
         Ok(()) => Ok(Completion::Completed),
-        Err(e @ Error::NoAdapter { .. }) if std::env::var_os("KHE_REQUIRE_ADAPTER").is_none() => {
+        Err(
+            e @ Error::NoAdapter {
+                choice: AdapterChoice::Auto,
+                ..
+            },
+        ) if !is_on(std::env::var_os("KHE_REQUIRE_ADAPTER").as_deref()) => {
             Ok(Completion::ignored_with(e))
         }
         Err(e) => Err(Failed::from(e)),
     })
+}
+
+fn is_on(variable: Option<&OsStr>) -> bool {
+    variable.is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// A device that draws nothing, from an adapter with this buffer limit and no other.
+fn noop_device(max_buffer_size: u64) -> (wgpu::Device, wgpu::Queue) {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions {
+        limits: Some(wgpu::Limits {
+            max_buffer_size,
+            ..wgpu::Limits::unlimited()
+        }),
+        ..wgpu::NoopBackendOptions::enabled()
+    };
+    let instance = wgpu::Instance::new(descriptor);
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    let (_, device, queue) = pollster::block_on(khe::request_device(
+        &instance,
+        &AdapterChoice::Auto,
+        None,
+        limits,
+    ))
+    .expect("the noop backend always has an adapter");
+    (device, queue)
 }
 
 /// A renderer whose camera shows one world unit per pixel.
@@ -138,14 +252,11 @@ fn particle_at(x: u32, y: u32, width: u32, height: u32) -> InstanceInput {
 }
 
 fn draw(renderer: &Renderer, particles: &[InstanceInput]) -> Result<image::RgbaImage, Error> {
-    // A vertex buffer cannot be empty, so it holds one particle more than is drawn.
-    let mut contents = particles.to_vec();
-    contents.push(particle_at(0, 0, 1, 1));
     let instances = renderer
         .device()
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Test Particles"),
-            contents: bytemuck::cast_slice(&contents),
+            contents: bytemuck::cast_slice(particles),
             usage: wgpu::BufferUsages::VERTEX,
         });
     renderer.render(&instances, particles.len() as u32);
