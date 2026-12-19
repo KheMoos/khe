@@ -29,7 +29,7 @@ cargo run --locked
 | `--adapter=software` | Use only an adapter that runs on the CPU. |
 | `--adapter=NAME` | Use the first adapter whose name contains `NAME`, in any letter case. |
 | `--screenshot=FRAME` | Save a screenshot of this frame, counted from 1, and exit. |
-| `--screenshot-path=PATH` | Where `--screenshot` and the Screenshot button save their image. The default is `khe-screenshot.png` in the current directory. The extension selects the format, and an existing file is replaced. |
+| `--screenshot-path=PATH` | Where `--screenshot` and the Screenshot button save their image, always as PNG. The path must end in `.png`. The default is `khe-screenshot.png` in the current directory. An existing file is replaced once the new image is complete. |
 
 ```sh
 cargo run --locked -- --screenshot=30 --screenshot-path=scene.png

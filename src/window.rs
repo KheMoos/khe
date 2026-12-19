@@ -2,6 +2,7 @@ use crate::device::{AdapterChoice, request_device};
 use crate::error::Error;
 use crate::options::{Options, USAGE};
 use crate::renderer::Renderer;
+use crate::screenshot::save_png;
 use crate::surface::WindowSurface;
 use moo::simulation::Simulation;
 use std::path::{Path, PathBuf};
@@ -152,13 +153,11 @@ async fn init(
 }
 
 fn save_screenshot(renderer: &Renderer, path: &Path) -> Result<(), ViewerError> {
-    renderer
-        .capture()?
-        .save(path)
-        .map_err(|source| ViewerError::SaveScreenshot {
-            path: path.to_path_buf(),
-            source,
-        })
+    let image = renderer.capture()?;
+    save_png(&image, path).map_err(|source| ViewerError::SaveScreenshot {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 use egui_wgpu::Renderer as EguiRenderer;
@@ -628,11 +627,11 @@ impl ApplicationHandler<InitResult> for App {
 
 /// Opens the viewer, configured by the command line, and returns when it closes.
 pub fn run() -> Result<(), ViewerError> {
-    if std::env::args().any(|arg| arg == "--help") {
+    if std::env::args_os().any(|arg| arg == "--help") {
         println!("{USAGE}");
         return Ok(());
     }
-    let options = Options::parse(std::env::args().skip(1)).map_err(ViewerError::Usage)?;
+    let options = Options::parse(std::env::args_os().skip(1)).map_err(ViewerError::Usage)?;
 
     let event_loop = EventLoop::<InitResult>::with_user_event()
         .build()

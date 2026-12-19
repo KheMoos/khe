@@ -6,6 +6,8 @@ pub mod error;
 mod options;
 pub mod renderer;
 #[cfg(feature = "viewer")]
+mod screenshot;
+#[cfg(feature = "viewer")]
 mod surface;
 #[cfg(feature = "viewer")]
 pub mod window;
