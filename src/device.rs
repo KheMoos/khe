@@ -15,8 +15,9 @@ pub enum AdapterChoice {
 
 /// Opens a device on the chosen adapter, which can present to `surface` if one is given.
 ///
-/// `required_limits` states what the caller needs. Its texture sizes are replaced by the
-/// adapter's own, so that they never rule an adapter out.
+/// `required_limits` states what the caller needs. Its texture and buffer sizes are replaced by
+/// the adapter's own, so that they never rule an adapter out and images can be as large as the
+/// adapter allows.
 pub async fn request_device(
     instance: &wgpu::Instance,
     choice: &AdapterChoice,
@@ -40,9 +41,14 @@ pub async fn request_device(
         details,
     })?;
 
+    let adapter_limits = adapter.limits();
+    let required_limits = wgpu::Limits {
+        max_buffer_size: adapter_limits.max_buffer_size,
+        ..required_limits.using_resolution(adapter_limits)
+    };
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
-            required_limits: required_limits.using_resolution(adapter.limits()),
+            required_limits,
             ..Default::default()
         })
         .await

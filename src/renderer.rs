@@ -216,6 +216,11 @@ impl Renderer {
     }
 
     /// Draws the first `count` particles of `instances`, a vertex buffer of [`InstanceInput`].
+    /// The buffer may be empty if `count` is 0.
+    ///
+    /// # Panics
+    ///
+    /// If `instances` holds fewer than `count` particles.
     pub fn render(&self, instances: &wgpu::Buffer, count: u32) {
         let mut encoder = self
             .device
@@ -246,65 +251,62 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_bind_group(0, &self.view_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, instances.slice(..));
-            render_pass.draw(0..4, 0..count);
+            // wgpu does not accept a slice of an empty buffer.
+            if count > 0 {
+                render_pass.set_pipeline(&self.pipeline);
+                render_pass.set_bind_group(0, &self.view_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, instances.slice(..));
+                render_pass.draw(0..4, 0..count);
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Reads back the image drawn last, waiting for the device to finish it.
+    ///
+    /// This does not work with WebGPU in a browser, where waiting is not possible: it returns
+    /// [`Error::Capture`].
     pub fn capture(&self) -> Result<image::RgbaImage, Error> {
         let size = self.image.size();
         let bytes_per_row = size.width * BYTES_PER_PIXEL;
-        let padded_bytes_per_row =
-            bytes_per_row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer_size = u64::from(padded_bytes_per_row) * u64::from(size.height);
-        let max_buffer_size = self.device.limits().max_buffer_size;
-        if buffer_size > max_buffer_size {
-            return Err(Error::Capture(format!(
-                "it takes {buffer_size} bytes and the device allows {max_buffer_size}"
-            )));
-        }
-
-        // Outside an error scope, wgpu panics on these failures, such as after losing the device.
-        let errors = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Capture Buffer"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Capture Encoder"),
-            });
-        encoder.copy_texture_to_buffer(
-            self.image.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: None,
-                },
-            },
-            size,
-        );
-        self.queue.submit(std::iter::once(encoder.finish()));
+        let padded_bytes_per_row = padded_bytes_per_row(size.width);
 
         let (sender, receiver) = std::sync::mpsc::channel();
-        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
-            // The receiver is gone if waiting for the device failed.
-            let _ = sender.send(result);
-        });
-        if let Some(e) = pollster::block_on(errors.pop()) {
-            return Err(Error::Capture(e.to_string()));
-        }
+        let buffer = catch_errors(&self.device, || {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Capture Buffer"),
+                size: u64::from(padded_bytes_per_row) * u64::from(size.height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Capture Encoder"),
+                });
+            encoder.copy_texture_to_buffer(
+                self.image.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bytes_per_row),
+                        rows_per_image: None,
+                    },
+                },
+                size,
+            );
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+                // The receiver is gone if the capture has already failed.
+                let _ = sender.send(result);
+            });
+            buffer
+        })
+        .map_err(|e| Error::Capture(e.to_string()))?;
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| Error::Capture(e.to_string()))?;
@@ -325,25 +327,67 @@ impl Renderer {
     }
 }
 
-fn create_image(device: &wgpu::Device, width: u32, height: u32) -> Result<wgpu::Texture, Error> {
-    let max = device.limits().max_texture_dimension_2d;
-    if !(1..=max).contains(&width) || !(1..=max).contains(&height) {
-        return Err(Error::ImageSize { width, height, max });
+fn padded_bytes_per_row(width: u32) -> u32 {
+    (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+/// Runs `work` and returns the first error it causes, on which wgpu would otherwise panic.
+fn catch_errors<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, wgpu::Error> {
+    // A browser reports errors only after control returns to it, and blocking until then panics.
+    // Errors go to wgpu's handler for uncaught ones there.
+    if cfg!(target_arch = "wasm32") {
+        return Ok(work());
     }
-    Ok(device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Image"),
-        size: wgpu::Extent3d {
+
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let value = work();
+    let memory = pollster::block_on(memory.pop());
+    let validation = pollster::block_on(validation.pop());
+    // Running out of memory makes later steps fail validation, so it is the cause.
+    match memory.or(validation) {
+        Some(e) => Err(e),
+        None => Ok(value),
+    }
+}
+
+fn create_image(device: &wgpu::Device, width: u32, height: u32) -> Result<wgpu::Texture, Error> {
+    let limits = device.limits();
+    let (max_side, max_bytes) = (limits.max_texture_dimension_2d, limits.max_buffer_size);
+    let sides = 1..=max_side;
+    if !sides.contains(&width)
+        || !sides.contains(&height)
+        // Capturing copies the image to a buffer.
+        || u64::from(padded_bytes_per_row(width)) * u64::from(height) > max_bytes
+    {
+        return Err(Error::ImageSize {
             width,
             height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: IMAGE_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    }))
+            max_side,
+            max_bytes,
+        });
+    }
+    catch_errors(device, || {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: IMAGE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    })
+    .map_err(|source| Error::CreateImage {
+        width,
+        height,
+        source,
+    })
 }

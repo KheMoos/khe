@@ -12,8 +12,19 @@ pub enum Error {
         adapter: String,
         source: wgpu::RequestDeviceError,
     },
-    /// The device cannot hold an image of this size.
-    ImageSize { width: u32, height: u32, max: u32 },
+    /// The device can never hold an image of this size, or never read one back.
+    ImageSize {
+        width: u32,
+        height: u32,
+        max_side: u32,
+        max_bytes: u64,
+    },
+    /// The image is within the device's limits, but the device could not create it.
+    CreateImage {
+        width: u32,
+        height: u32,
+        source: wgpu::Error,
+    },
     /// The rendered image could not be read back from the device.
     Capture(String),
 }
@@ -34,10 +45,21 @@ impl std::fmt::Display for Error {
             Self::RequestDevice { adapter, source } => {
                 write!(f, "graphics adapter {adapter} cannot be used: {source}")
             }
-            Self::ImageSize { width, height, max } => write!(
+            Self::ImageSize {
+                width,
+                height,
+                max_side,
+                max_bytes,
+            } => write!(
                 f,
-                "cannot render a {width}x{height} image: each side must be between 1 and {max} pixels"
+                "cannot render a {width}x{height} image: this device allows 1 to {max_side} pixels \
+                 per side and {max_bytes} bytes in total"
             ),
+            Self::CreateImage {
+                width,
+                height,
+                source,
+            } => write!(f, "cannot create a {width}x{height} image: {source}"),
             Self::Capture(reason) => write!(f, "cannot read the rendered image: {reason}"),
         }
     }
@@ -47,6 +69,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::RequestDevice { source, .. } => Some(source),
+            Self::CreateImage { source, .. } => Some(source),
             _ => None,
         }
     }
