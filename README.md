@@ -75,6 +75,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `AdapterChoice` also accepts `Software` and `Named`. To draw with a device that you opened yourself, use `Renderer::new`. wgpu's own environment variables, such as `WGPU_BACKEND`, limit which adapters Khe can find.
 
+### Particle input
+
+Khe reads two values per particle, both in world units: the position of the center and the radius. It accepts them in two ways:
+
+- `Renderer::render` draws one vertex buffer of `InstanceInput`, which takes 32 bytes per particle: position (3 × `f32`), radius (`f32`), then 16 bytes that Khe ignores.
+- `Renderer::render_with` draws vertex buffers in the caller's own layout, so a simulation's GPU buffer can be drawn without a copy. `Renderer::particle_pipeline` takes that layout once: the position as `Float32x3` at shader location 0 and the radius as `Float32` at location 1. They may come from different buffers, each with its own stride, and may be slices of larger buffers.
+
+Every buffer needs `wgpu::BufferUsages::VERTEX`.
+
 ### Tests
 
 The image tests run without a window. On a machine with no graphics adapter they are reported as ignored, with the reason. Set `KHE_REQUIRE_ADAPTER=1` to make them fail instead, for example in CI. An empty value or `0` leaves this off.

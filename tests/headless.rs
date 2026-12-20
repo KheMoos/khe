@@ -7,7 +7,11 @@ use khe::wgpu::{self, util::DeviceExt};
 use khe::{AdapterChoice, Error, InstanceInput, Renderer};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::{ffi::OsStr, process::ExitCode};
+use std::{
+    ffi::OsStr,
+    panic::{AssertUnwindSafe, catch_unwind},
+    process::ExitCode,
+};
 
 /// Refuses huge allocations, so that a test can run out of memory without using it up.
 struct LimitedAllocator;
@@ -94,6 +98,59 @@ fn main() -> ExitCode {
             }
             Ok(())
         }),
+        image_test("positions_and_radii_may_come_from_separate_buffers", || {
+            let renderer = renderer(64, 64)?;
+            // The fourth number is the caller's own, and would be a visible wrong radius.
+            let positions = [[-16.5f32, 0.5, 0.0, 1.0], [15.5, 0.5, 0.0, 1.0]];
+            // The first radius is outside the slice that is drawn.
+            let radii = [30.0f32, 4.0, 12.0];
+            let pipeline = renderer.particle_pipeline(&[
+                wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: 4,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![1 => Float32],
+                },
+            ]);
+            let positions = vertex_buffer(&renderer, bytemuck::cast_slice(&positions));
+            let radii = vertex_buffer(&renderer, bytemuck::cast_slice(&radii));
+            renderer.render_with(&pipeline, &[positions.slice(..), radii.slice(4..)], 2);
+            let image = renderer.capture()?;
+            for x in [13, 17, 37, 57] {
+                assert_is_particle(&image, x, 31);
+            }
+            for x in [10, 20, 34, 60] {
+                assert_pixel(&image, x, 31, BACKGROUND);
+            }
+            Ok(())
+        }),
+        Trial::test(
+            "layouts_that_do_not_advance_per_particle_are_refused",
+            || {
+                let (device, queue) = noop_device(1 << 20);
+                let renderer = Renderer::new(device, queue, 64, 64).map_err(Failed::from)?;
+                for (array_stride, step_mode, reason) in [
+                    (16, wgpu::VertexStepMode::Vertex, "VertexStepMode::Instance"),
+                    (0, wgpu::VertexStepMode::Instance, "stride above 0"),
+                ] {
+                    let layout = wgpu::VertexBufferLayout {
+                        array_stride,
+                        step_mode,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32],
+                    };
+                    let refused =
+                        catch_unwind(AssertUnwindSafe(|| renderer.particle_pipeline(&[layout])))
+                            .expect_err("the layout was accepted");
+                    let message = refused.downcast_ref::<String>().expect("a message");
+                    assert!(message.contains(reason), "got {message}");
+                }
+                Ok(())
+            },
+        ),
         image_test("resize_changes_the_image", || {
             let mut renderer = renderer(64, 64)?;
             draw(&renderer, &[])?;
@@ -252,15 +309,29 @@ fn particle_at(x: u32, y: u32, width: u32, height: u32) -> InstanceInput {
 }
 
 fn draw(renderer: &Renderer, particles: &[InstanceInput]) -> Result<image::RgbaImage, Error> {
-    let instances = renderer
+    let instances = vertex_buffer(renderer, bytemuck::cast_slice(particles));
+    renderer.render(&instances, particles.len() as u32);
+    renderer.capture()
+}
+
+fn vertex_buffer(renderer: &Renderer, contents: &[u8]) -> wgpu::Buffer {
+    renderer
         .device()
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Test Particles"),
-            contents: bytemuck::cast_slice(particles),
+            contents,
             usage: wgpu::BufferUsages::VERTEX,
-        });
-    renderer.render(&instances, particles.len() as u32);
-    renderer.capture()
+        })
+}
+
+/// For any point inside a particle, where the shader's grid and highlight change the color.
+#[track_caller]
+fn assert_is_particle(image: &image::RgbaImage, x: u32, y: u32) {
+    let actual = image.get_pixel(x, y).0;
+    assert!(
+        actual[2] > BACKGROUND[2] + 10,
+        "pixel ({x}, {y}) is {actual:?}, which is not a particle"
+    );
 }
 
 #[track_caller]
