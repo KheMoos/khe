@@ -40,3 +40,9 @@ Currently, this crate depends on Moo for its viewer and simulation backend. Moo 
 The intended Khe rendering core is independently usable. A separate viewer/adapter will depend on both Khe and Moo and translate simulation output into rendering inputs. That separation is planned, not yet implemented.
 
 The immediate development priority is Moo correctness, physical validation, and reliable bulk execution. Khe receives necessary maintenance while advanced rendering follows the physics foundation. See the shared [architecture and development order](https://github.com/KheMoos/moo/blob/main/docs/ARCHITECTURE.md).
+
+## License
+
+Khe is licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Khe by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

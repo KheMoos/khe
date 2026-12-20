@@ -4,6 +4,7 @@ version = "0.0.4"
 edition = "2024"
 description = "KheMoos rendering engine and interactive visualization application"
 repository = "https://github.com/KheMoos/khe"
+license = "MIT OR Apache-2.0"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
