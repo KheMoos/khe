@@ -8,21 +8,33 @@ repository = "https://github.com/KheMoos/khe"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "khe"
+required-features = ["viewer"]
+
+# Needs its own main to report a test as skipped at run time.
+[[test]]
+name = "headless"
+harness = false
+
 [features]
-default = []
-grpc = ["moo/grpc", "dep:tonic", "dep:prost", "dep:tokio"]
+default = ["viewer"]
+viewer = ["dep:moo", "dep:winit", "dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
+grpc = ["viewer", "moo/grpc", "dep:tonic", "dep:prost", "dep:tokio"]
 
 [dependencies]
-moo = { git = "https://github.com/KheMoos/moo.git", rev = "d9a3671ada20ca5601c371a450a6283078429df0" }
-winit = { version = "0.30.13", features = ["rwh_06"] }
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 pollster = "0.4"
-egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
-egui-wgpu = "0.38"
-egui-winit = "0.38"
 image = "0.25.9"
+
+# Interactive viewer
+moo = { git = "https://github.com/KheMoos/moo.git", rev = "d9a3671ada20ca5601c371a450a6283078429df0", optional = true }
+winit = { version = "0.30.13", features = ["rwh_06"], optional = true }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"], optional = true }
+egui-wgpu = { version = "0.38", optional = true }
+egui-winit = { version = "0.38", optional = true }
 
 # Optional gRPC Client
 tonic = { version = "0.12", optional = true }
@@ -36,3 +48,8 @@ web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlC
 console_error_panic_hook = "0.1"
 console_log = "1.0"
 getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+libtest-mimic = "0.8.2"
+# The noop backend lets a test choose the limits of its adapter.
+wgpu = { version = "30", features = ["noop"] }
