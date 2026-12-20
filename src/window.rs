@@ -118,7 +118,8 @@ async fn init(
     let size = window.inner_size();
     let (width, height) = (size.width.max(1), size.height.max(1));
     let mut renderer = Renderer::new(device.clone(), queue, width, height)?;
-    renderer.update_camera_ortho(800.0, 600.0);
+    let [world_width, world_height] = camera_size([width, height]);
+    renderer.update_camera_ortho(world_width, world_height);
     let surface = WindowSurface::new(surface, &adapter, device, width, height)?;
 
     let sim = MooSimulation::start(&renderer, 4096).await;
@@ -211,6 +212,23 @@ impl Gui {
             screenshot_status: String::new(),
         }
     }
+}
+
+/// The part of the world that the camera shows in an image of this many pixels.
+fn camera_size([width, height]: [u32; 2]) -> [f32; 2] {
+    const WORLD_WIDTH: f32 = 800.0;
+    [WORLD_WIDTH, WORLD_WIDTH * height as f32 / width as f32]
+}
+
+/// The world position under the mouse. The viewport shows the whole camera image, stretched to
+/// fit, so its own shape does not matter.
+fn world_position(mouse: egui::Pos2, viewport: egui::Rect, camera_size: [f32; 2]) -> [f32; 2] {
+    let from_center = (mouse - viewport.center()) / viewport.size();
+    // The mouse's y axis points down.
+    [
+        from_center.x * camera_size[0],
+        -from_center.y * camera_size[1],
+    ]
 }
 
 fn time_step_slider(ui: &mut egui::Ui, time_step: &mut f32) {
@@ -395,9 +413,7 @@ impl ApplicationHandler<InitResult> for App {
                         wgpu::FilterMode::Linear,
                         gui.texture_id,
                     );
-                    let aspect = physical_size.width as f32 / physical_size.height as f32;
-                    let world_width = 800.0;
-                    let world_height = world_width / aspect;
+                    let [world_width, world_height] = camera_size(surface.size());
                     renderer.update_camera_ortho(world_width, world_height);
                 }
             }
@@ -504,33 +520,8 @@ impl ApplicationHandler<InitResult> for App {
                         #[allow(clippy::collapsible_if)]
                         if let Some(mouse_pos) = ui.input(|i| i.pointer.hover_pos()) {
                             if rect.contains(mouse_pos) {
-                                // Local coordinates in the Image widget
-                                let local_x = mouse_pos.x - rect.min.x;
-                                let local_y = mouse_pos.y - rect.min.y;
-
-                                // Normalized Device Coordinates (-1 to 1)
-                                // Note: Inverted Y (Screen y goes down, World y goes up) -- Wait, Projection is orthographic.
-                                // Renderer Ortho: -half_w to half_w. 0,0 is center.
-                                // Texture: 0,0 is Top-Left (Vulkan/WGPU y down? No, WGPU NDC y is up, but standard texture sampling is y down 0..1)
-
-                                // Let's assume standard UV Mapping where (0,0) is Top-Left of the image.
-                                let uv_x = local_x / rect.width();
-                                let uv_y = local_y / rect.height();
-
-                                // Map UV to World (using current camera settings)
-                                let aspect = rect.width() / rect.height();
-
-                                // NOTE: We update camera to match the window aspect, but here the aspect might differ due to SidePanel.
-                                // Ideally we should update camera based on THIS rect size.
-                                // For now, let's assume loose coupling.
-
-                                let view_width = 800.0; // Fixed World Width for zoom
-                                let view_height = view_width / aspect;
-
-                                let world_x = (uv_x * 2.0 - 1.0) * (view_width / 2.0);
-                                let world_y = (1.0 - uv_y * 2.0) * (view_height / 2.0); // Flip Y
-
-                                world_mouse = [world_x, world_y];
+                                world_mouse =
+                                    world_position(mouse_pos, rect, camera_size(surface.size()));
 
                                 // Only interact if hovering viewport
                                 if ui.input(|i| i.pointer.primary_down()) {
@@ -648,6 +639,28 @@ pub fn run() -> Result<(), ViewerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mouse_is_where_the_stretched_image_shows_it() {
+        let camera = camera_size([1600, 1200]);
+        assert_eq!(camera, [800.0, 600.0]);
+        // Beside the settings panel, the viewport is narrower than the window.
+        let viewport = egui::Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(600.0, 600.0));
+        for (mouse, world) in [
+            ([500.0, 300.0], [0.0, 0.0]),
+            ([500.0, 500.0], [0.0, -200.0]),
+            ([200.0, 0.0], [-400.0, 300.0]),
+            ([800.0, 600.0], [400.0, -300.0]),
+        ] {
+            let actual = world_position(mouse.into(), viewport, camera);
+            for (actual, world) in actual.iter().zip(world) {
+                assert!(
+                    (actual - world).abs() < 0.01,
+                    "{mouse:?} gave {actual}, not {world}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn an_untouched_slider_keeps_the_exact_time_step() {
