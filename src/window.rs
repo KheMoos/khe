@@ -1,10 +1,10 @@
 use crate::device::{AdapterChoice, request_device};
 use crate::error::Error;
+use crate::moo_adapter::MooSimulation;
 use crate::options::{Options, USAGE};
 use crate::renderer::Renderer;
 use crate::screenshot::save_png;
 use crate::surface::WindowSurface;
-use moo::simulation::Simulation;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use winit::{
@@ -91,7 +91,7 @@ impl From<Error> for ViewerError {
 struct AsyncInitData {
     renderer: Renderer,
     surface: WindowSurface,
-    sim: Simulation,
+    sim: MooSimulation,
     gui: Gui,
 }
 
@@ -109,7 +109,7 @@ async fn init(
     let surface = instance
         .create_surface(window.clone())
         .map_err(ViewerError::CreateSurface)?;
-    // Moo's compute shaders run on this device too, and need more than drawing does.
+    // The simulation's compute shaders run on this device too, and need more than drawing does.
     let limits = wgpu::Limits::default();
     let (adapter, device, queue) =
         request_device(&instance, &adapter, Some(&surface), limits).await?;
@@ -121,7 +121,7 @@ async fn init(
     renderer.update_camera_ortho(800.0, 600.0);
     let surface = WindowSurface::new(surface, &adapter, device, width, height)?;
 
-    let sim = Simulation::new(renderer.device(), 4096).await;
+    let sim = MooSimulation::start(&renderer, 4096).await;
 
     let egui_ctx = egui::Context::default();
     let egui_state = EguiState::new(
@@ -142,7 +142,13 @@ async fn init(
         renderer.image_view(),
         wgpu::FilterMode::Linear,
     );
-    let gui = Gui::new(egui_ctx, egui_state, egui_renderer, texture_id);
+    let gui = Gui::new(
+        egui_ctx,
+        egui_state,
+        egui_renderer,
+        texture_id,
+        sim.time_step(),
+    );
 
     Ok(AsyncInitData {
         renderer,
@@ -169,9 +175,8 @@ pub struct Gui {
     renderer: EguiRenderer,
 
     // UI State
-    paused: bool,
     steps_per_frame: usize,
-    dt_log: f32, // Log scale for dt
+    time_step: f32,
 
     // Interaction
     cursor_pos: Option<[f32; 2]>,
@@ -191,14 +196,14 @@ impl Gui {
         state: EguiState,
         renderer: EguiRenderer,
         texture_id: egui::TextureId,
+        time_step: f32,
     ) -> Self {
         Self {
             ctx,
             state,
             renderer,
-            paused: false,
-            steps_per_frame: 10,
-            dt_log: -2.3, // ~0.005
+            steps_per_frame: 1,
+            time_step,
             cursor_pos: None,
             mouse_pressed: false,
             texture_id,
@@ -206,6 +211,14 @@ impl Gui {
             screenshot_status: String::new(),
         }
     }
+}
+
+fn time_step_slider(ui: &mut egui::Ui, time_step: &mut f32) {
+    ui.add(
+        egui::Slider::new(time_step, 1e-4..=1e-1)
+            .logarithmic(true)
+            .text("Time step"),
+    );
 }
 
 use winit::application::ApplicationHandler;
@@ -223,7 +236,7 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     surface: Option<WindowSurface>,
-    sim: Option<Simulation>,
+    sim: Option<MooSimulation>,
     gui: Option<Gui>,
 
     // UI State for initialization
@@ -429,9 +442,6 @@ impl ApplicationHandler<InitResult> for App {
                 event_loop.set_control_flow(ControlFlow::Poll);
                 self.undrawable_since = None;
 
-                // Update params from UI
-                let dt = 10.0f32.powf(gui.dt_log);
-
                 let mut world_mouse = [0.0, 0.0];
                 let mut is_interacting = false;
 
@@ -447,14 +457,14 @@ impl ApplicationHandler<InitResult> for App {
                             ui.separator();
 
                             if ui
-                                .button(if gui.paused {
-                                    "▶ Resume"
-                                } else {
+                                .button(if sim.is_running() {
                                     "⏸ Pause"
+                                } else {
+                                    "▶ Resume"
                                 })
                                 .clicked()
                             {
-                                gui.paused = !gui.paused;
+                                sim.set_running(!sim.is_running());
                             }
                             if ui.button("⟲ Reset").clicked() {
                                 sim.reset(renderer.queue());
@@ -471,11 +481,11 @@ impl ApplicationHandler<InitResult> for App {
                                 egui::Slider::new(&mut gui.steps_per_frame, 1..=20)
                                     .text("Steps/Frame"),
                             );
-                            ui.add(egui::Slider::new(&mut gui.dt_log, -4.0..=-1.0).text("Log(dt)"));
+                            time_step_slider(ui, &mut gui.time_step);
 
                             ui.separator();
                             ui.label("Stats");
-                            ui.label(format!("Particles: {}", sim.n_particles));
+                            ui.label(format!("Particles: {}", sim.particle_count()));
                             ui.label(format!("FPS: {:.1}", 60.0)); // TODO: Real FPS
                         });
 
@@ -531,24 +541,9 @@ impl ApplicationHandler<InitResult> for App {
                     });
                 });
 
-                // Update params (using newly calculated world_mouse)
-                sim.compute.write_params(
-                    renderer.queue(),
-                    moo::platform::compute::SimConfig {
-                        dt,
-                        h: 25.0,
-                        rho0: 0.01,
-                        stiffness: 2000.0,
-                        viscosity: 200.0,
-                        mouse_pos: world_mouse, // Updated from Viewport logic
-                        mouse_pressed: is_interacting,
-                    },
-                );
-
-                if !gui.paused {
-                    for _ in 0..gui.steps_per_frame {
-                        sim.step(renderer.device(), renderer.queue());
-                    }
+                sim.set_input(gui.time_step, world_mouse, is_interacting);
+                for _ in 0..gui.steps_per_frame {
+                    sim.step(renderer.device(), renderer.queue());
                 }
 
                 gui.state
@@ -575,7 +570,7 @@ impl ApplicationHandler<InitResult> for App {
                     }
                 }
 
-                renderer.render(sim.compute.current_buffer(), sim.n_particles);
+                sim.render(renderer);
                 surface.present_gui(
                     renderer.queue(),
                     frame,
@@ -647,5 +642,17 @@ pub fn run() -> Result<(), ViewerError> {
         (Some(e), _) => Err(e),
         (None, Some(frame)) => Err(ViewerError::ClosedBeforeScreenshot { frame }),
         (None, None) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_untouched_slider_keeps_the_exact_time_step() {
+        let mut time_step = 0.005;
+        egui::__run_test_ui(|ui| time_step_slider(ui, &mut time_step));
+        assert_eq!(time_step, 0.005);
     }
 }

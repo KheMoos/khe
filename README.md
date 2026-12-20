@@ -21,6 +21,8 @@ cargo test --locked
 cargo run --locked
 ```
 
+The viewer opens with Moo's simulation running. Pause stops it and Resume continues it. Reset returns to the start state and leaves the simulation running or paused. Moo is an early prototype: its particles fall and soon collapse into a thin line on the floor.
+
 ### Viewer options
 
 | Option | Effect |
@@ -104,7 +106,7 @@ This repository was extracted from the `khe/` directory of [Moo](https://github.
 
 ## Dependency boundary
 
-This crate depends on Moo for its viewer and simulation backend, both behind the default `viewer` feature. Moo does not depend on Khe; this is a one-way dependency, not mutual engine coupling.
+This crate depends on Moo for its viewer and simulation backend, both behind the default `viewer` feature. The viewer window runs and draws Moo only through `src/moo_adapter.rs`, which knows Moo's buffer layout and starts, steps, and resets the simulation. Moo does not depend on Khe; this is a one-way dependency, not mutual engine coupling.
 
 The rendering core builds and runs without Moo. A separate viewer/adapter crate that depends on both and translates simulation output into rendering inputs is planned, not yet implemented.
 
