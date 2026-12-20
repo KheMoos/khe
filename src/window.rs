@@ -62,6 +62,12 @@ impl Gui {
 use winit::application::ApplicationHandler;
 use winit::window::WindowId;
 
+// Roughly one frame at 60 Hz.
+const SURFACE_RETRY: std::time::Duration = std::time::Duration::from_millis(16);
+
+// Longer than the covered frames that macOS reports while a new window is appearing.
+const SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 struct App {
     #[allow(unused)]
     proxy: EventLoopProxy<AsyncInitData>,
@@ -77,6 +83,8 @@ struct App {
     // Automation
     frame_count: u64,
     screenshot_frame: Option<u64>,
+    undrawable_since: Option<std::time::Instant>,
+    screenshot_failed: bool,
 }
 
 impl App {
@@ -101,6 +109,8 @@ impl App {
             init_height: 600.0,
             frame_count: 0,
             screenshot_frame,
+            undrawable_since: None,
+            screenshot_failed: false,
         }
     }
 }
@@ -134,6 +144,7 @@ impl ApplicationHandler<AsyncInitData> for App {
             }
 
             let window_clone = window.clone();
+            let display = event_loop.owned_display_handle();
             #[cfg(target_arch = "wasm32")]
             let proxy = self.proxy.clone();
 
@@ -141,7 +152,7 @@ impl ApplicationHandler<AsyncInitData> for App {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let (renderer, sim, gui) = pollster::block_on(async move {
-                    let mut renderer = Renderer::new(window_clone.clone()).await;
+                    let mut renderer = Renderer::new(window_clone.clone(), display).await;
                     renderer.update_camera_ortho(800.0, 600.0);
                     let sim = Simulation::new(renderer.device(), 4096).await;
 
@@ -175,7 +186,7 @@ impl ApplicationHandler<AsyncInitData> for App {
             #[cfg(target_arch = "wasm32")]
             {
                 wasm_bindgen_futures::spawn_local(async move {
-                    let mut renderer = Renderer::new(window_clone.clone()).await;
+                    let mut renderer = Renderer::new(window_clone.clone(), display).await;
                     renderer.update_camera_ortho(800.0, 600.0);
                     let sim = Simulation::new(renderer.device(), 4096).await;
 
@@ -203,6 +214,12 @@ impl ApplicationHandler<AsyncInitData> for App {
                         .expect("Failed to send init event");
                 });
             }
+        }
+    }
+
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            event_loop.set_control_flow(ControlFlow::Poll);
         }
     }
 
@@ -239,6 +256,9 @@ impl ApplicationHandler<AsyncInitData> for App {
             WindowEvent::Resized(physical_size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(physical_size);
+                    if let Some(texture_id) = gui.texture_id {
+                        renderer.update_texture(&mut gui.renderer, texture_id);
+                    }
                     let aspect = physical_size.width as f32 / physical_size.height as f32;
                     let world_width = 800.0;
                     let world_height = world_width / aspect;
@@ -262,6 +282,36 @@ impl ApplicationHandler<AsyncInitData> for App {
                 let renderer = self.renderer.as_mut().unwrap();
                 let sim = self.sim.as_mut().unwrap();
 
+                // Acquired before any simulation work so that a frame that cannot be shown does
+                // not advance the simulation.
+                let frame = match renderer.acquire_frame() {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        // Nobody may be there to uncover the window during an automated capture.
+                        if self.screenshot_frame.is_some() {
+                            let since = *self
+                                .undrawable_since
+                                .get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed() >= SCREENSHOT_TIMEOUT {
+                                self.screenshot_failed = true;
+                                event_loop.exit();
+                                return;
+                            }
+                        }
+                        // Metal reports a covered window without blocking, so retrying on every
+                        // loop iteration would spin.
+                        event_loop.set_control_flow(ControlFlow::wait_duration(SURFACE_RETRY));
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("Render Error: {e}");
+                        event_loop.exit();
+                        return;
+                    }
+                };
+                event_loop.set_control_flow(ControlFlow::Poll);
+                self.undrawable_since = None;
+
                 // Update params from UI
                 let dt = 10.0f32.powf(gui.dt_log);
 
@@ -270,12 +320,12 @@ impl ApplicationHandler<AsyncInitData> for App {
 
                 // Egui Frame
                 let raw_input = gui.state.take_egui_input(window);
-                let full_output = gui.ctx.run(raw_input, |ctx| {
+                let mut full_output = gui.ctx.run_ui(raw_input, |ui| {
                     // 1. Side Panel (Settings)
-                    egui::SidePanel::left("settings_panel")
+                    egui::Panel::left("settings_panel")
                         .resizable(true)
-                        .default_width(200.0)
-                        .show(ctx, |ui| {
+                        .default_size(200.0)
+                        .show(ui, |ui| {
                             ui.heading("Configuration");
                             ui.separator();
 
@@ -316,7 +366,7 @@ impl ApplicationHandler<AsyncInitData> for App {
                         });
 
                     // 2. Central Panel (Viewport)
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         // Draw Offscreen Texture
                         if let Some(texture_id) = gui.texture_id {
                             let available_size = ui.available_size();
@@ -401,16 +451,16 @@ impl ApplicationHandler<AsyncInitData> for App {
                 };
 
                 // Handle Texture Deltas (Fonts, User Images)
-                for (id, image_delta) in &full_output.textures_delta.set {
-                    gui.renderer.update_texture(
-                        renderer.device(),
-                        renderer.queue(),
-                        *id,
-                        image_delta,
-                    );
-                }
-                for id in &full_output.textures_delta.free {
-                    gui.renderer.free_texture(id);
+                // Drained because egui asserts the deltas are empty when the frame output drops.
+                for (id, image_deltas) in full_output.textures_delta.set.drain() {
+                    for image_delta in &image_deltas {
+                        gui.renderer.update_texture(
+                            renderer.device(),
+                            renderer.queue(),
+                            id,
+                            image_delta,
+                        );
+                    }
                 }
 
                 // Determine Capture Request
@@ -433,16 +483,19 @@ impl ApplicationHandler<AsyncInitData> for App {
                     capture_path = Some(auto_path);
                 }
 
-                if let Err(e) = renderer.render_compute(
+                renderer.render_compute(
+                    frame,
                     sim.compute.current_buffer(),
                     sim.n_particles,
                     Some(&mut gui.renderer),
                     &clipped_primitives,
                     &screen_descriptor,
                     capture_path,
-                ) {
-                    eprintln!("Render Error: {:?}", e);
-                    event_loop.exit();
+                );
+
+                // The primitives painted above may still use these textures.
+                for id in full_output.textures_delta.free.drain() {
+                    gui.renderer.free_texture(&id);
                 }
 
                 if self.screenshot_frame.is_some()
@@ -455,8 +508,11 @@ impl ApplicationHandler<AsyncInitData> for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(window) = self.window.as_ref() {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // While a surface retry is pending, the wait deadline schedules the next redraw.
+        if event_loop.control_flow() == ControlFlow::Poll
+            && let Some(window) = self.window.as_ref()
+        {
             window.request_redraw();
         }
     }
@@ -471,4 +527,11 @@ pub fn run() {
     let proxy = event_loop.create_proxy();
     let mut app = App::new(proxy);
     let _ = event_loop.run_app(&mut app);
+    if app.screenshot_failed {
+        eprintln!(
+            "Screenshot failed: the window was not visible for {} seconds",
+            SCREENSHOT_TIMEOUT.as_secs()
+        );
+        std::process::exit(1);
+    }
 }

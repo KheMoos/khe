@@ -13,15 +13,15 @@ default = []
 grpc = ["moo/grpc", "dep:tonic", "dep:prost", "dep:tokio"]
 
 [dependencies]
-moo = { git = "https://github.com/KheMoos/moo.git", rev = "2bfb2c607a7fe61369aacaa8ce1061b8427d12d7" }
-winit = { version = "0.30", features = ["rwh_06"] }
-wgpu = "27"
+moo = { git = "https://github.com/KheMoos/moo.git", rev = "d9a3671ada20ca5601c371a450a6283078429df0" }
+winit = { version = "0.30.13", features = ["rwh_06"] }
+wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 pollster = "0.4"
-egui = "0.33"
-egui-wgpu = "0.33"
-egui-winit = "0.33"
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+egui-wgpu = "0.38"
+egui-winit = "0.38"
 image = "0.25.9"
 
 # Optional gRPC Client

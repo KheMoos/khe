@@ -14,7 +14,7 @@ This is an early rendering prototype using wgpu, with an egui/winit viewer and G
 
 ## Build and run
 
-Install a Rust toolchain supporting edition 2024 and use a machine with a compatible graphics backend.
+Install Rust 1.95 or newer and use a machine with a compatible graphics backend.
 
 ```sh
 cargo test --locked
