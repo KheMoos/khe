@@ -178,6 +178,7 @@ pub struct Gui {
     // UI State
     steps_per_frame: usize,
     time_step: f32,
+    frame_rate: FrameRate,
 
     // Interaction
     cursor_pos: Option<[f32; 2]>,
@@ -205,6 +206,7 @@ impl Gui {
             renderer,
             steps_per_frame: 1,
             time_step,
+            frame_rate: FrameRate::default(),
             cursor_pos: None,
             mouse_pressed: false,
             texture_id,
@@ -229,6 +231,32 @@ fn world_position(mouse: egui::Pos2, viewport: egui::Rect, camera_size: [f32; 2]
         from_center.x * camera_size[0],
         -from_center.y * camera_size[1],
     ]
+}
+
+/// The average frame rate, renewed often enough to follow changes and rarely enough to read.
+#[derive(Default)]
+struct FrameRate {
+    /// When the current average began, in seconds.
+    since: Option<f64>,
+    frames: u32,
+    fps: Option<f64>,
+}
+
+impl FrameRate {
+    const PERIOD: f64 = 0.5;
+
+    /// Counts a frame that starts at `time`, in seconds, and returns the last finished average.
+    fn update(&mut self, time: f64) -> Option<f64> {
+        let since = *self.since.get_or_insert(time);
+        let elapsed = time - since;
+        if elapsed >= Self::PERIOD {
+            self.fps = Some(f64::from(self.frames) / elapsed);
+            self.since = Some(time);
+            self.frames = 0;
+        }
+        self.frames += 1;
+        self.fps
+    }
 }
 
 fn time_step_slider(ui: &mut egui::Ui, time_step: &mut f32) {
@@ -463,6 +491,8 @@ impl ApplicationHandler<InitResult> for App {
 
                 // Egui Frame
                 let raw_input = gui.state.take_egui_input(window);
+                // Not in the closure below, which egui may run more than once per frame.
+                let fps = raw_input.time.and_then(|time| gui.frame_rate.update(time));
                 let mut full_output = gui.ctx.run_ui(raw_input, |ui| {
                     // 1. Side Panel (Settings)
                     egui::Panel::left("settings_panel")
@@ -502,7 +532,10 @@ impl ApplicationHandler<InitResult> for App {
                             ui.separator();
                             ui.label("Stats");
                             ui.label(format!("Particles: {}", sim.particle_count()));
-                            ui.label(format!("FPS: {:.1}", 60.0)); // TODO: Real FPS
+                            ui.label(match fps {
+                                Some(fps) => format!("FPS: {fps:.1}"),
+                                None => "FPS: measuring".to_string(),
+                            });
                         });
 
                     // 2. Central Panel (Viewport)
@@ -659,6 +692,21 @@ mod tests {
                     "{mouse:?} gave {actual}, not {world}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_frame_rate_is_measured() {
+        let mut frame_rate = FrameRate::default();
+        assert_eq!(frame_rate.update(5.0), None);
+        for (frame_time, fps) in [(0.125, 8.0), (0.0625, 16.0), (2.0, 0.5)] {
+            let mut time = frame_rate.since.unwrap();
+            let mut shown = None;
+            for _ in 0..16 {
+                time += frame_time;
+                shown = frame_rate.update(time);
+            }
+            assert_eq!(shown, Some(fps));
         }
     }
 
