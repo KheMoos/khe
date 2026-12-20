@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/khe-whale-v1.png" alt="Khe icon" width="220">
+  <img src="docs/assets/khe-whale-v2.png" alt="Khe icon" width="220">
 </p>
 
 # Khe
