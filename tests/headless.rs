@@ -7,7 +7,11 @@ use khe::wgpu::{self, util::DeviceExt};
 use khe::{AdapterChoice, Error, InstanceInput, Renderer};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::{ffi::OsStr, process::ExitCode};
+use std::{
+    ffi::OsStr,
+    panic::{AssertUnwindSafe, catch_unwind},
+    process::ExitCode,
+};
 
 /// Refuses huge allocations, so that a test can run out of memory without using it up.
 struct LimitedAllocator;
@@ -94,6 +98,59 @@ fn main() -> ExitCode {
             }
             Ok(())
         }),
+        image_test("positions_and_radii_may_come_from_separate_buffers", || {
+            let renderer = renderer(64, 64)?;
+            // The fourth number is the caller's own, and would be a visible wrong radius.
+            let positions = [[-16.5f32, 0.5, 0.0, 1.0], [15.5, 0.5, 0.0, 1.0]];
+            // The first radius is outside the slice that is drawn.
+            let radii = [30.0f32, 4.0, 12.0];
+            let pipeline = renderer.particle_pipeline(&[
+                wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                },
+                wgpu::VertexBufferLayout {
+                    array_stride: 4,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![1 => Float32],
+                },
+            ]);
+            let positions = vertex_buffer(&renderer, bytemuck::cast_slice(&positions));
+            let radii = vertex_buffer(&renderer, bytemuck::cast_slice(&radii));
+            renderer.render_with(&pipeline, &[positions.slice(..), radii.slice(4..)], 2);
+            let image = renderer.capture()?;
+            for x in [13, 17, 37, 57] {
+                assert_is_particle(&image, x, 31);
+            }
+            for x in [10, 20, 34, 60] {
+                assert_pixel(&image, x, 31, BACKGROUND);
+            }
+            Ok(())
+        }),
+        Trial::test(
+            "layouts_that_do_not_advance_per_particle_are_refused",
+            || {
+                let (device, queue) = noop_device(1 << 20);
+                let renderer = Renderer::new(device, queue, 64, 64).map_err(Failed::from)?;
+                for (array_stride, step_mode, reason) in [
+                    (16, wgpu::VertexStepMode::Vertex, "VertexStepMode::Instance"),
+                    (0, wgpu::VertexStepMode::Instance, "stride above 0"),
+                ] {
+                    let layout = wgpu::VertexBufferLayout {
+                        array_stride,
+                        step_mode,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32],
+                    };
+                    let refused =
+                        catch_unwind(AssertUnwindSafe(|| renderer.particle_pipeline(&[layout])))
+                            .expect_err("the layout was accepted");
+                    let message = refused.downcast_ref::<String>().expect("a message");
+                    assert!(message.contains(reason), "got {message}");
+                }
+                Ok(())
+            },
+        ),
         image_test("resize_changes_the_image", || {
             let mut renderer = renderer(64, 64)?;
             draw(&renderer, &[])?;
@@ -186,6 +243,8 @@ fn main() -> ExitCode {
             Ok(())
         }),
     ];
+    #[cfg(feature = "viewer")]
+    let tests = tests.into_iter().chain(moo_simulation::tests()).collect();
     libtest_mimic::run(&Arguments::from_args(), tests).exit_code()
 }
 
@@ -252,15 +311,29 @@ fn particle_at(x: u32, y: u32, width: u32, height: u32) -> InstanceInput {
 }
 
 fn draw(renderer: &Renderer, particles: &[InstanceInput]) -> Result<image::RgbaImage, Error> {
-    let instances = renderer
+    let instances = vertex_buffer(renderer, bytemuck::cast_slice(particles));
+    renderer.render(&instances, particles.len() as u32);
+    renderer.capture()
+}
+
+fn vertex_buffer(renderer: &Renderer, contents: &[u8]) -> wgpu::Buffer {
+    renderer
         .device()
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Test Particles"),
-            contents: bytemuck::cast_slice(particles),
+            contents,
             usage: wgpu::BufferUsages::VERTEX,
-        });
-    renderer.render(&instances, particles.len() as u32);
-    renderer.capture()
+        })
+}
+
+/// For any point inside a particle, where the shader's grid and highlight change the color.
+#[track_caller]
+fn assert_is_particle(image: &image::RgbaImage, x: u32, y: u32) {
+    let actual = image.get_pixel(x, y).0;
+    assert!(
+        actual[2] > BACKGROUND[2] + 10,
+        "pixel ({x}, {y}) is {actual:?}, which is not a particle"
+    );
 }
 
 #[track_caller]
@@ -274,4 +347,170 @@ fn assert_pixel(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 4]) {
         close,
         "pixel ({x}, {y}) is {actual:?}, expected {expected:?}"
     );
+}
+
+#[cfg(feature = "viewer")]
+mod moo_simulation {
+    use super::*;
+    use khe::moo_adapter::MooSimulation;
+
+    const PARTICLES: u32 = 4096;
+
+    pub fn tests() -> Vec<Trial> {
+        vec![
+            image_test(
+                "moo_particles_are_visible_at_their_radius_from_the_start",
+                || {
+                    const PIXELS: u32 = 128;
+                    const PIXELS_PER_UNIT: f32 = 4.0;
+                    let (mut renderer, sim) = start(PIXELS)?;
+                    let world_size = PIXELS as f32 / PIXELS_PER_UNIT;
+                    renderer.update_camera_ortho(world_size, world_size);
+                    sim.render(&renderer);
+                    let image = renderer.capture()?;
+
+                    let state = &sim.simulation().state;
+                    let radius = state.radius[0] as f32;
+                    assert!(state.radius.iter().all(|&r| r as f32 == radius));
+                    assert_ne!(radius, state.mass[0] as f32);
+                    let visible: Vec<[f32; 2]> = state
+                        .q
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .map(|q| [q[0] as f32, q[1] as f32])
+                        .filter(|q| q.iter().all(|c| c.abs() < world_size / 2.0 + radius))
+                        .collect();
+
+                    let (mut inside, mut outside) = (0, 0);
+                    for y in 0..PIXELS {
+                        for x in 0..PIXELS {
+                            let world_x = (x as f32 + 0.5) / PIXELS_PER_UNIT - world_size / 2.0;
+                            let world_y = world_size / 2.0 - (y as f32 + 0.5) / PIXELS_PER_UNIT;
+                            let distance = visible
+                                .iter()
+                                .map(|[px, py]| (px - world_x).hypot(py - world_y))
+                                .fold(f32::INFINITY, f32::min);
+                            // Particles fade out over the outer part of their radius.
+                            if distance < 0.85 * radius {
+                                assert_is_particle(&image, x, y);
+                                inside += 1;
+                            } else if distance > radius + 0.5 / PIXELS_PER_UNIT {
+                                assert_pixel(&image, x, y, BACKGROUND);
+                                outside += 1;
+                            }
+                        }
+                    }
+                    assert!(inside > 0 && outside > 0, "{inside} in, {outside} out");
+                    Ok(())
+                },
+            ),
+            image_test("moo_particles_move_from_the_start", || {
+                let (renderer, mut sim) = start(64)?;
+                assert!(sim.is_running());
+                let before = positions(&renderer, &sim);
+                sim.step(renderer.device(), renderer.queue());
+                let after = positions(&renderer, &sim);
+                for (before, after) in before.iter().zip(&after) {
+                    assert!(after.iter().all(|c| c.is_finite()), "{after:?}");
+                    assert_ne!(before, after);
+                }
+                Ok(())
+            }),
+            image_test("moo_time_step_sets_how_far_particles_move", || {
+                let (renderer, mut sim) = start(64)?;
+                let initial = positions(&renderer, &sim);
+                let time_step = sim.time_step();
+                assert_eq!(time_step, sim.simulation().config.dt);
+                // The last particle starts at the top, where it falls freely.
+                let mut fall = |time_step| {
+                    sim.reset(renderer.queue());
+                    sim.set_input(time_step, [0.0; 2], false);
+                    sim.step(renderer.device(), renderer.queue());
+                    initial.last().unwrap()[1] - positions(&renderer, &sim).last().unwrap()[1]
+                };
+                // The distance of a free fall grows with the square of the time.
+                let ratio = fall(2.0 * time_step) / fall(time_step);
+                assert!((ratio - 4.0).abs() < 0.1, "got {ratio}");
+                Ok(())
+            }),
+            image_test("moo_particles_are_pulled_to_a_pressed_mouse", || {
+                let (renderer, mut sim) = start(64)?;
+                let initial = positions(&renderer, &sim);
+                let particle = initial
+                    .iter()
+                    .position(|&[x, y, _]| [x, y] == [0.0, 0.0])
+                    .expect("a particle starts in the middle");
+                let mut moved_right = |pressed| {
+                    sim.reset(renderer.queue());
+                    sim.set_input(sim.time_step(), [30.0, 0.0], pressed);
+                    sim.step(renderer.device(), renderer.queue());
+                    positions(&renderer, &sim)[particle][0]
+                };
+                let (pressed, released) = (moved_right(true), moved_right(false));
+                assert!(pressed > released + 0.5, "{pressed} against {released}");
+                Ok(())
+            }),
+            image_test(
+                "moo_reset_restores_the_start_and_keeps_running_or_paused",
+                || {
+                    let (renderer, mut sim) = start(64)?;
+                    let (device, queue) = (renderer.device(), renderer.queue());
+                    let initial = positions(&renderer, &sim);
+                    for running in [true, false] {
+                        sim.set_running(true);
+                        sim.step(device, queue);
+                        assert_ne!(positions(&renderer, &sim), initial);
+
+                        sim.set_running(running);
+                        sim.reset(queue);
+                        assert_eq!(sim.is_running(), running);
+                        assert_eq!(positions(&renderer, &sim), initial);
+
+                        sim.step(device, queue);
+                        assert_eq!(positions(&renderer, &sim) != initial, running);
+                    }
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    /// Starts Moo as the viewer does, on a device that can also compute.
+    fn start(size: u32) -> Result<(Renderer, MooSimulation), Error> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let (_, device, queue) = pollster::block_on(khe::request_device(
+            &instance,
+            &AdapterChoice::Auto,
+            None,
+            wgpu::Limits::default(),
+        ))?;
+        let renderer = Renderer::new(device, queue, size, size)?;
+        let sim = pollster::block_on(MooSimulation::start(&renderer, PARTICLES));
+        Ok((renderer, sim))
+    }
+
+    /// Reads the positions from the buffer that is drawn.
+    fn positions(renderer: &Renderer, sim: &MooSimulation) -> Vec<[f32; 3]> {
+        let (device, particles) = (renderer.device(), sim.simulation().compute.current_buffer());
+        let copy = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Test Readback"),
+            size: particles.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(particles, 0, &copy, 0, particles.size());
+        renderer.queue().submit([encoder.finish()]);
+        copy.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the device finishes the copy");
+        let bytes = copy.get_mapped_range(..).expect("the copy is mapped");
+        bytemuck::pod_collect_to_vec::<u8, [f32; 8]>(&bytes)
+            .iter()
+            .map(|&[x, y, z, ..]| [x, y, z])
+            .collect()
+    }
 }

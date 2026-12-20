@@ -3,6 +3,8 @@ pub mod backend;
 pub mod device;
 pub mod error;
 #[cfg(feature = "viewer")]
+pub mod moo_adapter;
+#[cfg(feature = "viewer")]
 mod options;
 pub mod renderer;
 #[cfg(feature = "viewer")]

@@ -1,10 +1,10 @@
 use crate::device::{AdapterChoice, request_device};
 use crate::error::Error;
+use crate::moo_adapter::MooSimulation;
 use crate::options::{Options, USAGE};
 use crate::renderer::Renderer;
 use crate::screenshot::save_png;
 use crate::surface::WindowSurface;
-use moo::simulation::Simulation;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use winit::{
@@ -91,7 +91,7 @@ impl From<Error> for ViewerError {
 struct AsyncInitData {
     renderer: Renderer,
     surface: WindowSurface,
-    sim: Simulation,
+    sim: MooSimulation,
     gui: Gui,
 }
 
@@ -109,7 +109,7 @@ async fn init(
     let surface = instance
         .create_surface(window.clone())
         .map_err(ViewerError::CreateSurface)?;
-    // Moo's compute shaders run on this device too, and need more than drawing does.
+    // The simulation's compute shaders run on this device too, and need more than drawing does.
     let limits = wgpu::Limits::default();
     let (adapter, device, queue) =
         request_device(&instance, &adapter, Some(&surface), limits).await?;
@@ -118,10 +118,11 @@ async fn init(
     let size = window.inner_size();
     let (width, height) = (size.width.max(1), size.height.max(1));
     let mut renderer = Renderer::new(device.clone(), queue, width, height)?;
-    renderer.update_camera_ortho(800.0, 600.0);
+    let [world_width, world_height] = camera_size([width, height]);
+    renderer.update_camera_ortho(world_width, world_height);
     let surface = WindowSurface::new(surface, &adapter, device, width, height)?;
 
-    let sim = Simulation::new(renderer.device(), 4096).await;
+    let sim = MooSimulation::start(&renderer, 4096).await;
 
     let egui_ctx = egui::Context::default();
     let egui_state = EguiState::new(
@@ -142,7 +143,13 @@ async fn init(
         renderer.image_view(),
         wgpu::FilterMode::Linear,
     );
-    let gui = Gui::new(egui_ctx, egui_state, egui_renderer, texture_id);
+    let gui = Gui::new(
+        egui_ctx,
+        egui_state,
+        egui_renderer,
+        texture_id,
+        sim.time_step(),
+    );
 
     Ok(AsyncInitData {
         renderer,
@@ -169,9 +176,9 @@ pub struct Gui {
     renderer: EguiRenderer,
 
     // UI State
-    paused: bool,
     steps_per_frame: usize,
-    dt_log: f32, // Log scale for dt
+    time_step: f32,
+    frame_rate: FrameRate,
 
     // Interaction
     cursor_pos: Option<[f32; 2]>,
@@ -191,14 +198,15 @@ impl Gui {
         state: EguiState,
         renderer: EguiRenderer,
         texture_id: egui::TextureId,
+        time_step: f32,
     ) -> Self {
         Self {
             ctx,
             state,
             renderer,
-            paused: false,
-            steps_per_frame: 10,
-            dt_log: -2.3, // ~0.005
+            steps_per_frame: 1,
+            time_step,
+            frame_rate: FrameRate::default(),
             cursor_pos: None,
             mouse_pressed: false,
             texture_id,
@@ -206,6 +214,57 @@ impl Gui {
             screenshot_status: String::new(),
         }
     }
+}
+
+/// The part of the world that the camera shows in an image of this many pixels.
+fn camera_size([width, height]: [u32; 2]) -> [f32; 2] {
+    const WORLD_WIDTH: f32 = 800.0;
+    [WORLD_WIDTH, WORLD_WIDTH * height as f32 / width as f32]
+}
+
+/// The world position under the mouse. The viewport shows the whole camera image, stretched to
+/// fit, so its own shape does not matter.
+fn world_position(mouse: egui::Pos2, viewport: egui::Rect, camera_size: [f32; 2]) -> [f32; 2] {
+    let from_center = (mouse - viewport.center()) / viewport.size();
+    // The mouse's y axis points down.
+    [
+        from_center.x * camera_size[0],
+        -from_center.y * camera_size[1],
+    ]
+}
+
+/// The average frame rate, renewed often enough to follow changes and rarely enough to read.
+#[derive(Default)]
+struct FrameRate {
+    /// When the current average began, in seconds.
+    since: Option<f64>,
+    frames: u32,
+    fps: Option<f64>,
+}
+
+impl FrameRate {
+    const PERIOD: f64 = 0.5;
+
+    /// Counts a frame that starts at `time`, in seconds, and returns the last finished average.
+    fn update(&mut self, time: f64) -> Option<f64> {
+        let since = *self.since.get_or_insert(time);
+        let elapsed = time - since;
+        if elapsed >= Self::PERIOD {
+            self.fps = Some(f64::from(self.frames) / elapsed);
+            self.since = Some(time);
+            self.frames = 0;
+        }
+        self.frames += 1;
+        self.fps
+    }
+}
+
+fn time_step_slider(ui: &mut egui::Ui, time_step: &mut f32) {
+    ui.add(
+        egui::Slider::new(time_step, 1e-4..=1e-1)
+            .logarithmic(true)
+            .text("Time step"),
+    );
 }
 
 use winit::application::ApplicationHandler;
@@ -223,7 +282,7 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     surface: Option<WindowSurface>,
-    sim: Option<Simulation>,
+    sim: Option<MooSimulation>,
     gui: Option<Gui>,
 
     // UI State for initialization
@@ -382,9 +441,7 @@ impl ApplicationHandler<InitResult> for App {
                         wgpu::FilterMode::Linear,
                         gui.texture_id,
                     );
-                    let aspect = physical_size.width as f32 / physical_size.height as f32;
-                    let world_width = 800.0;
-                    let world_height = world_width / aspect;
+                    let [world_width, world_height] = camera_size(surface.size());
                     renderer.update_camera_ortho(world_width, world_height);
                 }
             }
@@ -429,14 +486,13 @@ impl ApplicationHandler<InitResult> for App {
                 event_loop.set_control_flow(ControlFlow::Poll);
                 self.undrawable_since = None;
 
-                // Update params from UI
-                let dt = 10.0f32.powf(gui.dt_log);
-
                 let mut world_mouse = [0.0, 0.0];
                 let mut is_interacting = false;
 
                 // Egui Frame
                 let raw_input = gui.state.take_egui_input(window);
+                // Not in the closure below, which egui may run more than once per frame.
+                let fps = raw_input.time.and_then(|time| gui.frame_rate.update(time));
                 let mut full_output = gui.ctx.run_ui(raw_input, |ui| {
                     // 1. Side Panel (Settings)
                     egui::Panel::left("settings_panel")
@@ -447,14 +503,14 @@ impl ApplicationHandler<InitResult> for App {
                             ui.separator();
 
                             if ui
-                                .button(if gui.paused {
-                                    "▶ Resume"
-                                } else {
+                                .button(if sim.is_running() {
                                     "⏸ Pause"
+                                } else {
+                                    "▶ Resume"
                                 })
                                 .clicked()
                             {
-                                gui.paused = !gui.paused;
+                                sim.set_running(!sim.is_running());
                             }
                             if ui.button("⟲ Reset").clicked() {
                                 sim.reset(renderer.queue());
@@ -471,12 +527,15 @@ impl ApplicationHandler<InitResult> for App {
                                 egui::Slider::new(&mut gui.steps_per_frame, 1..=20)
                                     .text("Steps/Frame"),
                             );
-                            ui.add(egui::Slider::new(&mut gui.dt_log, -4.0..=-1.0).text("Log(dt)"));
+                            time_step_slider(ui, &mut gui.time_step);
 
                             ui.separator();
                             ui.label("Stats");
-                            ui.label(format!("Particles: {}", sim.n_particles));
-                            ui.label(format!("FPS: {:.1}", 60.0)); // TODO: Real FPS
+                            ui.label(format!("Particles: {}", sim.particle_count()));
+                            ui.label(match fps {
+                                Some(fps) => format!("FPS: {fps:.1}"),
+                                None => "FPS: measuring".to_string(),
+                            });
                         });
 
                     // 2. Central Panel (Viewport)
@@ -494,33 +553,8 @@ impl ApplicationHandler<InitResult> for App {
                         #[allow(clippy::collapsible_if)]
                         if let Some(mouse_pos) = ui.input(|i| i.pointer.hover_pos()) {
                             if rect.contains(mouse_pos) {
-                                // Local coordinates in the Image widget
-                                let local_x = mouse_pos.x - rect.min.x;
-                                let local_y = mouse_pos.y - rect.min.y;
-
-                                // Normalized Device Coordinates (-1 to 1)
-                                // Note: Inverted Y (Screen y goes down, World y goes up) -- Wait, Projection is orthographic.
-                                // Renderer Ortho: -half_w to half_w. 0,0 is center.
-                                // Texture: 0,0 is Top-Left (Vulkan/WGPU y down? No, WGPU NDC y is up, but standard texture sampling is y down 0..1)
-
-                                // Let's assume standard UV Mapping where (0,0) is Top-Left of the image.
-                                let uv_x = local_x / rect.width();
-                                let uv_y = local_y / rect.height();
-
-                                // Map UV to World (using current camera settings)
-                                let aspect = rect.width() / rect.height();
-
-                                // NOTE: We update camera to match the window aspect, but here the aspect might differ due to SidePanel.
-                                // Ideally we should update camera based on THIS rect size.
-                                // For now, let's assume loose coupling.
-
-                                let view_width = 800.0; // Fixed World Width for zoom
-                                let view_height = view_width / aspect;
-
-                                let world_x = (uv_x * 2.0 - 1.0) * (view_width / 2.0);
-                                let world_y = (1.0 - uv_y * 2.0) * (view_height / 2.0); // Flip Y
-
-                                world_mouse = [world_x, world_y];
+                                world_mouse =
+                                    world_position(mouse_pos, rect, camera_size(surface.size()));
 
                                 // Only interact if hovering viewport
                                 if ui.input(|i| i.pointer.primary_down()) {
@@ -531,24 +565,9 @@ impl ApplicationHandler<InitResult> for App {
                     });
                 });
 
-                // Update params (using newly calculated world_mouse)
-                sim.compute.write_params(
-                    renderer.queue(),
-                    moo::platform::compute::SimConfig {
-                        dt,
-                        h: 25.0,
-                        rho0: 0.01,
-                        stiffness: 2000.0,
-                        viscosity: 200.0,
-                        mouse_pos: world_mouse, // Updated from Viewport logic
-                        mouse_pressed: is_interacting,
-                    },
-                );
-
-                if !gui.paused {
-                    for _ in 0..gui.steps_per_frame {
-                        sim.step(renderer.device(), renderer.queue());
-                    }
+                sim.set_input(gui.time_step, world_mouse, is_interacting);
+                for _ in 0..gui.steps_per_frame {
+                    sim.step(renderer.device(), renderer.queue());
                 }
 
                 gui.state
@@ -575,7 +594,7 @@ impl ApplicationHandler<InitResult> for App {
                     }
                 }
 
-                renderer.render(sim.compute.current_buffer(), sim.n_particles);
+                sim.render(renderer);
                 surface.present_gui(
                     renderer.queue(),
                     frame,
@@ -647,5 +666,54 @@ pub fn run() -> Result<(), ViewerError> {
         (Some(e), _) => Err(e),
         (None, Some(frame)) => Err(ViewerError::ClosedBeforeScreenshot { frame }),
         (None, None) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mouse_is_where_the_stretched_image_shows_it() {
+        let camera = camera_size([1600, 1200]);
+        assert_eq!(camera, [800.0, 600.0]);
+        // Beside the settings panel, the viewport is narrower than the window.
+        let viewport = egui::Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(600.0, 600.0));
+        for (mouse, world) in [
+            ([500.0, 300.0], [0.0, 0.0]),
+            ([500.0, 500.0], [0.0, -200.0]),
+            ([200.0, 0.0], [-400.0, 300.0]),
+            ([800.0, 600.0], [400.0, -300.0]),
+        ] {
+            let actual = world_position(mouse.into(), viewport, camera);
+            for (actual, world) in actual.iter().zip(world) {
+                assert!(
+                    (actual - world).abs() < 0.01,
+                    "{mouse:?} gave {actual}, not {world}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_frame_rate_is_measured() {
+        let mut frame_rate = FrameRate::default();
+        assert_eq!(frame_rate.update(5.0), None);
+        for (frame_time, fps) in [(0.125, 8.0), (0.0625, 16.0), (2.0, 0.5)] {
+            let mut time = frame_rate.since.unwrap();
+            let mut shown = None;
+            for _ in 0..16 {
+                time += frame_time;
+                shown = frame_rate.update(time);
+            }
+            assert_eq!(shown, Some(fps));
+        }
+    }
+
+    #[test]
+    fn an_untouched_slider_keeps_the_exact_time_step() {
+        let mut time_step = 0.005;
+        egui::__run_test_ui(|ui| time_step_slider(ui, &mut time_step));
+        assert_eq!(time_step, 0.005);
     }
 }

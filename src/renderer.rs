@@ -9,10 +9,13 @@ const IMAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const BYTES_PER_PIXEL: u32 = 4;
 
 /// One particle in the buffer given to [`Renderer::render`].
+///
+/// Particles that are laid out differently can be drawn with [`Renderer::particle_pipeline`].
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct InstanceInput {
     pub position: [f32; 3],
+    /// In world units, like the position.
     pub radius: f32,
     /// The shader gives every particle the same tint and ignores this.
     pub color: [f32; 3],
@@ -37,6 +40,8 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
 
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
     view_buffer: wgpu::Buffer,
     view_bind_group: wgpu::BindGroup,
@@ -107,63 +112,22 @@ impl Renderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Render Pipeline"),
-            layout: Some(&pipeline_layout),
-            cache: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<InstanceInput>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 12,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 16,
-                            shader_location: 2,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: IMAGE_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-        });
+        let pipeline = create_pipeline(
+            &device,
+            &shader,
+            &pipeline_layout,
+            &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceInput>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32],
+            }],
+        );
 
         Ok(Self {
             device,
             queue,
+            shader,
+            pipeline_layout,
             pipeline,
             view_buffer,
             view_bind_group,
@@ -215,6 +179,43 @@ impl Renderer {
             .write_buffer(&self.view_buffer, 0, bytemuck::cast_slice(&[uniform]));
     }
 
+    /// Prepares to draw particles from buffers that the caller lays out, for
+    /// [`Renderer::render_with`].
+    ///
+    /// `buffers` says where each particle keeps the two values that Khe reads. Both are in world
+    /// units, and they may share a buffer or come from different ones:
+    ///
+    /// | Shader location | Value | Format |
+    /// | --- | --- | --- |
+    /// | 0 | position of the center | `Float32x3` |
+    /// | 1 | radius | `Float32` |
+    ///
+    /// Each buffer needs [`wgpu::VertexStepMode::Instance`], so that it advances once per
+    /// particle, and the stride from one particle to the next. The stride may skip over values
+    /// that Khe does not read.
+    ///
+    /// # Panics
+    ///
+    /// If `buffers` lacks one of these values, does not advance with every particle, or describes
+    /// a layout that the device cannot read.
+    pub fn particle_pipeline(
+        &self,
+        buffers: &[wgpu::VertexBufferLayout<'_>],
+    ) -> wgpu::RenderPipeline {
+        // wgpu accepts both, but would draw wrong particles and miss buffers that are too short.
+        for (slot, buffer) in buffers.iter().enumerate() {
+            assert!(
+                buffer.step_mode == wgpu::VertexStepMode::Instance,
+                "particle buffer {slot} must use VertexStepMode::Instance"
+            );
+            assert!(
+                buffer.array_stride > 0,
+                "particle buffer {slot} must have a stride above 0"
+            );
+        }
+        create_pipeline(&self.device, &self.shader, &self.pipeline_layout, buffers)
+    }
+
     /// Draws the first `count` particles of `instances`, a vertex buffer of [`InstanceInput`].
     /// The buffer may be empty if `count` is 0.
     ///
@@ -222,6 +223,22 @@ impl Renderer {
     ///
     /// If `instances` holds fewer than `count` particles.
     pub fn render(&self, instances: &wgpu::Buffer, count: u32) {
+        self.render_with(&self.pipeline, &[instances.slice(..)], count);
+    }
+
+    /// Draws the first `count` particles of `buffers`, which are all or part of vertex buffers, in
+    /// the order that `pipeline` was given their layouts by [`Renderer::particle_pipeline`]. They
+    /// may be empty if `count` is 0.
+    ///
+    /// # Panics
+    ///
+    /// If a buffer is missing or its slice holds fewer than `count` particles.
+    pub fn render_with(
+        &self,
+        pipeline: &wgpu::RenderPipeline,
+        buffers: &[wgpu::BufferSlice<'_>],
+        count: u32,
+    ) {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -251,11 +268,13 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            // wgpu does not accept a slice of an empty buffer.
+            // wgpu cannot bind an empty slice.
             if count > 0 {
-                render_pass.set_pipeline(&self.pipeline);
+                render_pass.set_pipeline(pipeline);
                 render_pass.set_bind_group(0, &self.view_bind_group, &[]);
-                render_pass.set_vertex_buffer(0, instances.slice(..));
+                for (slot, &buffer) in (0..).zip(buffers) {
+                    render_pass.set_vertex_buffer(slot, buffer);
+                }
                 render_pass.draw(0..4, 0..count);
             }
         }
@@ -325,6 +344,48 @@ impl Renderer {
         Ok(image::RgbaImage::from_raw(size.width, size.height, pixels)
             .expect("one row of pixels was copied per image row"))
     }
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    buffers: &[wgpu::VertexBufferLayout<'_>],
+) -> wgpu::RenderPipeline {
+    let buffers: Vec<_> = buffers.iter().cloned().map(Some).collect();
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Render Pipeline"),
+        layout: Some(layout),
+        cache: None,
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &buffers,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: IMAGE_FORMAT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+    })
 }
 
 fn padded_bytes_per_row(width: u32) -> u32 {
